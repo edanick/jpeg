@@ -1,0 +1,15 @@
+{
+    name: "jpegtest",
+    version: "0.1.0",
+    description: "Proof suite for the pure-Silver JPEG codec: units, roundtrip, progressive, restarts, metadata, corrupt inputs",
+    author: "Silver",
+    copyright: "Copyright 2026 Silver",
+    entry: "demo.sr",
+    sources: [
+        "demo.sr"
+    ],
+    output: "build/jpegtest.exe",
+    imports: [
+        "jpeg.qs"
+    ]
+}

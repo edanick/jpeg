@@ -1,0 +1,250 @@
+mod export jpeg;
+
+// bitio.sr -- MSB-first entropy bit reader and writer (T.81 Annex F).
+//
+// READER. Bits arrive most-significant-bit first from every byte. The
+// 32-bit window `buf` keeps the valid bits left-aligned (bit 31 down),
+// `cnt` counts them, so peek(n) is one logical shift and skip(n) slides
+// the window. Bytes travel through the FF00 unstuffing rule of
+// JPEG-DEC-15: an entropy 0xFF is always followed by 0x00 (literal FF);
+// any other byte after 0xFF is a marker -- the reader stops there,
+// records the marker code, and leaves `pos` ON the 0xFF so the segment
+// walker can resume. When bits are needed past a marker or past end of
+// data the window feeds zero bits and raises `starved` (the scan driver
+// turns that into E_TRUNCATED if blocks are still owed; legit streams
+// never over-read, JPEG-DEC-16 padding is simply never decoded).
+//
+// WRITER. Same order, mirrored: putCode/putBits push MSB-first, every
+// completed byte is emitted through 0xFF -> 0xFF 0x00 stuffing, and
+// finish() pads the trailing partial byte with 1-bits (JPEG-ENC-14).
+
+class JpegBitReader {
+    private byte[] data;
+    private int dataLen;
+    private int pos;
+    private int buf;
+    private int cnt;
+    private int marker;
+    private bool starved;
+
+    construct(byte[] inputData, int at) {
+        this.data = inputData;
+        this.dataLen = inputData.length;
+        this.pos = at;
+        this.buf = 0;
+        this.cnt = 0;
+        this.marker = 0;
+        this.starved = false;
+    }
+
+    public int position() { return this.pos; }
+
+    public int markerFound() { return this.marker; }
+
+    public bool starved() { return this.starved; }
+
+    // Load one unstuffed byte into the window. A marker stops the load
+    // with pos left on its 0xFF.
+    private void loadOne() {
+        if (this.pos >= this.dataLen) {
+            this.starved = true;
+            return;
+        }
+        int b = this.data[this.pos];
+        if (b == 255) {
+            if (this.pos + 1 >= this.dataLen) {
+                this.starved = true;
+                return;
+            }
+            int next = this.data[this.pos + 1];
+            if (next == 0) {
+                this.pos = this.pos + 2;
+                this.putInWindow(255);
+                return;
+            }
+            this.marker = next;
+            return;
+        }
+        this.pos++;
+        this.putInWindow(b);
+    }
+
+    private void putInWindow(int byteValue) {
+        this.buf = (this.buf | (byteValue << (24 - this.cnt))) & 0xFFFFFFFF;
+        this.cnt = this.cnt + 8;
+    }
+
+    public void fill(int want) {
+        while (this.cnt < want && this.marker == 0) {
+            int before = this.pos;
+            this.loadOne();
+            if (this.pos == before && this.marker == 0) {
+                return;
+            }
+        }
+    }
+
+    // Top n bits of the window as an unsigned value (n <= 24).
+    public int peek(int n) {
+        if (this.cnt < n) {
+            this.fill(n);
+            if (this.cnt < n) {
+                int have = this.cnt;
+                if (have == 0) { return 0; }
+                return this.buf >> (32 - have);
+            }
+        }
+        return this.buf >> (32 - n);
+    }
+
+    public void skip(int n) {
+        this.buf = (this.buf << n) & 0xFFFFFFFF;
+        this.cnt = this.cnt - n;
+    }
+
+    // Receive an n-bit unsigned value.
+    public int receive(int n) {
+        if (n == 0) { return 0; }
+        int v = this.peek(n);
+        this.skip(n);
+        return v;
+    }
+
+    // Receive n bits and sign-extend per T.81 F.2.2.1 (JPEG-DEC-14).
+    public int receiveExtend(int n) {
+        int v = this.receive(n);
+        if (v < (1 << (n - 1))) {
+            v = v + ((0 - 1) << n) + 1;
+        }
+        return v;
+    }
+
+    public int readBit() {
+        return this.receive(1);
+    }
+
+    // Drop the partial trailing bits so the next load is byte aligned.
+    public void alignToByte() {
+        int drop = this.cnt & 7;
+        if (drop > 0) {
+            this.skip(drop);
+        }
+    }
+
+    // Finish a scan: drop partial bits plus any whole padding bytes
+    // already buffered (fill never lets marker bytes in, so anything
+    // buffered past the last code is pre-marker padding) and report the
+    // next marker. Returns the marker code (0 if the data ran out).
+    public int finishScan() {
+        this.alignToByte();
+        this.cnt = 0;
+        this.buf = 0;
+        if (this.marker != 0) {
+            return this.marker;
+        }
+        // Skip 0xFF fill bytes that were never loaded (JPEG-DEC-16).
+        while (this.pos + 1 < this.dataLen && this.data[this.pos] == 255 && this.data[this.pos + 1] == 255) {
+            this.pos++;
+        }
+        if (this.pos + 1 < this.dataLen && this.data[this.pos] == 255) {
+            this.marker = this.data[this.pos + 1];
+            return this.marker;
+        }
+        return 0;
+    }
+
+    // Consume a restart marker the scan driver has verified: clear the
+    // marker state and resume reading after the RSTn bytes.
+    public void consumeRestart() {
+        this.pos = this.pos + 2;
+        this.marker = 0;
+        this.buf = 0;
+        this.cnt = 0;
+    }
+
+    // Drop every buffered bit and resume at a raw byte offset (restart
+    // parking: buffered bytes were pre-marker padding).
+    public void discardBuffered() {
+        this.buf = 0;
+        this.cnt = 0;
+    }
+
+    public void parkAt(int at) {
+        this.pos = at;
+    }
+}
+
+class JpegBitWriter {
+    private int[] out;
+    private int at;
+    private int buf;
+    private int cnt;
+
+    construct() {
+        this.out = new int[1024];
+        this.at = 0;
+        this.buf = 0;
+        this.cnt = 0;
+    }
+
+    private void ensure(int extra) {
+        if (this.at + extra <= this.out.length) { return; }
+        int grow = this.out.length * 2;
+        if (grow < this.at + extra) {
+            grow = this.at + extra;
+        }
+        int[] bigger = new int[grow];
+        for (int i = 0; i < this.at; i++) {
+            bigger[i] = this.out[i];
+        }
+        this.out = bigger;
+    }
+
+    private void emitByte(int byteValue) {
+        this.ensure(1);
+        this.out[this.at] = byteValue & 255;
+        this.at++;
+    }
+
+    // Push the low `n` bits of `bits` (an unsigned value), MSB first.
+    public void putBits(int bits, int n) {
+        if (n <= 0) { return; }
+        bits = bits & ((1 << n) - 1);
+        for (int i = n - 1; i >= 0; i--) {
+            this.buf = ((this.buf << 1) | ((bits >> i) & 1)) & 0xFFFFFFFF;
+            this.cnt++;
+            if (this.cnt == 8) {
+                int b = this.buf & 255;
+                this.emitByte(b);
+                if (b == 255) {
+                    this.emitByte(0);
+                }
+                this.buf = 0;
+                this.cnt = 0;
+            }
+        }
+    }
+
+    // Huffman code helper: push code of known length.
+    public void putCode(int code, int length) {
+        this.putBits(code, length);
+    }
+
+    // Pad the final partial byte with 1-bits (JPEG-ENC-14) and reset.
+    public void finish() {
+        if (this.cnt > 0) {
+            int pad = 8 - this.cnt;
+            this.putBits((1 << pad) - 1, pad);
+        }
+    }
+
+    public int[] bytes() {
+        int[] copy = new int[this.at];
+        for (int i = 0; i < this.at; i++) {
+            copy[i] = this.out[i];
+        }
+        return copy;
+    }
+
+    public int length() { return this.at; }
+}

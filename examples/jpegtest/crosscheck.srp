@@ -1,0 +1,15 @@
+{
+    name: "jpegcross",
+    version: "0.1.0",
+    description: "Cross-decoder check: our decode vs an independent decoder of the same progressive file",
+    author: "Silver",
+    copyright: "Copyright 2026 Silver",
+    entry: "crosscheck.sr",
+    sources: [
+        "crosscheck.sr"
+    ],
+    output: "build/jpegcross.exe",
+    imports: [
+        "jpeg.qs"
+    ]
+}

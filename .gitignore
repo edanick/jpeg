@@ -1,0 +1,6 @@
+# Build output (silverc)
+#   build/jpeg.qs               <- silverc jpeg.srp
+#   examples/jpegtest/jpeg.qs   <- copy of build/jpeg.qs (see SPEC.md "Build and proof")
+#   examples/jpegtest/build/    <- jpegtest.exe, jpegcross.exe, generated test files
+build/
+examples/jpegtest/jpeg.qs

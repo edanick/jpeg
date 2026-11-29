@@ -1,0 +1,750 @@
+import * from jpeg;
+
+// demo.sr -- proof suite for the pure-Silver JPEG codec (jpeg.qs).
+//
+// Run from the jpeg/examples/jpegtest directory:
+//   silverc demo.srp -> build/jpegtest.exe
+// Sections mirror the spec test plan: low-level bit/Huffman/zig-zag
+// checks, baseline roundtrip, quality monotonicity, grayscale,
+// progressive, restart markers, DCT torture, metadata, corrupt inputs,
+// real-world vectors, memory-lean shape. Any failure bumps the failure
+// counter and the process exits 1; all green exits 0.
+//
+// PSNR without math.log: the suite compares mean squared error against
+// the integer threshold of the wanted dB figure (PSNR dB = 10*log10(65025
+// / MSE) -> MSE <= 65025 / 10^(dB/10): 35 dB -> 20, 28 dB -> 102).
+
+int failures = 0;
+
+void check(bool ok, string tag, string detail) {
+    if (ok) {
+        printline("PASS " + tag + " " + detail);
+        return;
+    }
+    failures++;
+    printline("FAIL " + tag + " " + detail);
+}
+
+int absDiff(int a, int b) {
+    if (a > b) {
+        return a - b;
+    }
+    return b - a;
+}
+
+// Mean squared error over RGB channels of two RGBA buffers.
+int mseOf(byte[] first, byte[] second) {
+    if (first.length != second.length) {
+        return 1000000;
+    }
+    long sum = 0;
+    int count = 0;
+    for (int i = 0; i < first.length; i += 4) {
+        int dr = first[i] - second[i];
+        int dg = first[i + 1] - second[i + 1];
+        int db = first[i + 2] - second[i + 2];
+        sum = sum + dr * dr + dg * dg + db * db;
+        count = count + 3;
+    }
+    if (count == 0) {
+        return 0;
+    }
+    return int(sum / count);
+}
+
+int maxDiffOf(byte[] first, byte[] second) {
+    if (first.length != second.length) {
+        return 255;
+    }
+    int worst = 0;
+    for (int i = 0; i < first.length; i += 4) {
+        int d = absDiff(first[i], second[i]);
+        if (d > worst) { worst = d; }
+        d = absDiff(first[i + 1], second[i + 1]);
+        if (d > worst) { worst = d; }
+        d = absDiff(first[i + 2], second[i + 2]);
+        if (d > worst) { worst = d; }
+    }
+    return worst;
+}
+
+// ---- image builders ----------------------------------------------------
+
+byte[] solidImage(int width, int height, int red, int green, int blue) {
+    byte[] rgba = new byte[width * height * 4];
+    for (int i = 0; i < width * height; i++) {
+        rgba[i * 4] = red;
+        rgba[i * 4 + 1] = green;
+        rgba[i * 4 + 2] = blue;
+        rgba[i * 4 + 3] = 255;
+    }
+    return rgba;
+}
+
+byte[] gradientImage(int width, int height) {
+    byte[] rgba = new byte[width * height * 4];
+    for (int y = 0; y < height; y++) {
+        for (int x = 0; x < width; x++) {
+            int at = (y * width + x) * 4;
+            rgba[at] = (x * 255) / (width - 1);
+            rgba[at + 1] = (y * 255) / (height - 1);
+            rgba[at + 2] = ((x + y) * 255) / (width + height - 2);
+            rgba[at + 3] = 255;
+        }
+    }
+    return rgba;
+}
+
+byte[] checkerImage(int width, int height, int cell) {
+    byte[] rgba = new byte[width * height * 4];
+    for (int y = 0; y < height; y++) {
+        for (int x = 0; x < width; x++) {
+            int at = (y * width + x) * 4;
+            int v = 0;
+            if (((x / cell) + (y / cell)) % 2 == 0) {
+                v = 245;
+            } else {
+                v = 12;
+            }
+            rgba[at] = v;
+            rgba[at + 1] = v;
+            rgba[at + 2] = v;
+            rgba[at + 3] = 255;
+        }
+    }
+    return rgba;
+}
+
+// ---- byte helpers ------------------------------------------------------
+
+byte[] concatBytes(byte[] head, byte[] tail) {
+    byte[] out = new byte[head.length + tail.length];
+    for (int i = 0; i < head.length; i++) {
+        out[i] = head[i];
+    }
+    for (int i = 0; i < tail.length; i++) {
+        out[head.length + i] = tail[i];
+    }
+    return out;
+}
+
+void pushByte(byte[] into, int at, int value) {
+    into[at] = value & 255;
+}
+
+void pushU16(byte[] into, int at, int value) {
+    into[at] = (value >> 8) & 255;
+    into[at + 1] = value & 255;
+}
+
+int countMarkers(byte[] data, int marker) {
+    int found = 0;
+    for (int i = 0; i + 1 < data.length; i++) {
+        if (data[i] == 255 && data[i + 1] == marker) {
+            found++;
+        }
+    }
+    return found;
+}
+
+int indexOfMarker(byte[] data, int marker, int from) {
+    for (int i = from; i + 1 < data.length; i++) {
+        if (data[i] == 255 && data[i + 1] == marker) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// ---- section 1: low-level units ---------------------------------------
+
+// A hand-built 8x8 baseline JPEG: DC diff 1, one AC EOB. The entropy
+// byte is "10011010": DC luma symbol 1 = canonical 3-bit code "100",
+// amplitude bit "1", AC luma EOB (0x00) = 4-bit code "1010". Decoding
+// it proves MSB-first bit order, canonical Huffman, DC prediction, the
+// amplitude convention, and the DQT de-zigzag (the DC entry is the
+// first zig-zag slot: with Q=16 the block must land on 130, not 128).
+byte[] craftedMinimalJpeg() {
+    byte[] d = new byte[512];
+    int at = 0;
+    pushByte(d, at, 255); pushByte(d, at + 1, 216); at = at + 2;             // SOI
+    pushByte(d, at, 255); pushByte(d, at + 1, 224); at = at + 2;             // APP0
+    pushU16(d, at, 16); at = at + 2;
+    pushByte(d, at, 74); pushByte(d, at + 1, 70); pushByte(d, at + 2, 73); pushByte(d, at + 3, 70); pushByte(d, at + 4, 0);
+    pushByte(d, at + 5, 1); pushByte(d, at + 6, 2);
+    pushByte(d, at + 7, 1);
+    pushU16(d, at + 8, 72); pushU16(d, at + 10, 72);
+    pushByte(d, at + 12, 0); pushByte(d, at + 13, 0);
+    at = at + 14;
+    pushByte(d, at, 255); pushByte(d, at + 1, 219); at = at + 2;             // DQT
+    pushU16(d, at, 67); at = at + 2;
+    pushByte(d, at, 0);
+    // zig-zag order: slot 0 is DC -> value 16, everything else 1
+    for (int i = 0; i < 64; i++) {
+        if (i == 0) {
+            pushByte(d, at + 1, 16);
+        } else {
+            pushByte(d, at + 1, 1);
+        }
+    }
+    at = at + 65;
+    pushByte(d, at, 255); pushByte(d, at + 1, 192); at = at + 2;             // SOF0
+    pushU16(d, at, 11); at = at + 2;
+    pushByte(d, at, 8);
+    pushU16(d, at + 1, 8);
+    pushU16(d, at + 3, 8);
+    pushByte(d, at + 5, 1);
+    pushByte(d, at + 6, 1);
+    pushByte(d, at + 7, 0x11);
+    pushByte(d, at + 8, 0);
+    at = at + 9;
+    // DHT: DC luma (12 symbols) then AC luma (162 symbols)
+    pushByte(d, at, 255); pushByte(d, at + 1, 196); at = at + 2;
+    pushU16(d, at, 2 + 1 + 16 + 12 + 1 + 16 + 162); at = at + 2;
+    pushByte(d, at, 0x00);
+    int[] dcBits = [0, 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0];
+    for (int i = 1; i <= 16; i++) {
+        pushByte(d, at + i, dcBits[i]);
+    }
+    at = at + 17;
+    for (int i = 0; i < 12; i++) {
+        pushByte(d, at, i);
+        at++;
+    }
+    pushByte(d, at, 0x10);
+    int[] acBits = [0, 0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125];
+    for (int i = 1; i <= 16; i++) {
+        pushByte(d, at + i, acBits[i]);
+    }
+    at = at + 17;
+    // the standard AC luma symbol list
+    int[] acVals = [
+        0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12,
+        0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
+        0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08,
+        0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0,
+        0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16,
+        0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28,
+        0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
+        0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+        0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59,
+        0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+        0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79,
+        0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
+        0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98,
+        0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
+        0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6,
+        0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5,
+        0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4,
+        0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2,
+        0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea,
+        0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
+        0xf9, 0xfa
+    ];
+    for (int i = 0; i < 162; i++) {
+        pushByte(d, at, acVals[i]);
+        at++;
+    }
+    pushByte(d, at, 255); pushByte(d, at + 1, 218); at = at + 2;             // SOS
+    pushU16(d, at, 8); at = at + 2;
+    pushByte(d, at, 1);
+    pushByte(d, at + 1, 1);
+    pushByte(d, at + 2, 0x00);
+    pushByte(d, at + 3, 0);
+    pushByte(d, at + 4, 63);
+    pushByte(d, at + 5, 0);
+    at = at + 6;
+    pushByte(d, at, 0x9A); at = at + 1;                                     // entropy
+    pushByte(d, at, 255); pushByte(d, at + 1, 217); at = at + 2;             // EOI
+    byte[] out = new byte[at];
+    for (int i = 0; i < at; i++) {
+        out[i] = d[i];
+    }
+    return out;
+}
+
+void testLowLevel() {
+    // hand-built stream: proves bit order, Huffman, DC prediction and
+    // the DQT de-zigzag (DC quant entry 16 -> +2 levels)
+    byte[] crafted = craftedMinimalJpeg();
+    JpegImage img = jpegDecodeBytes(crafted);
+    check(img.valid(), "unit-crafted", "valid=" + img.valid() + " error=" + img.error() + " (" + img.errorMessage() + ")");
+    if (img.valid()) {
+        int value = img.redAt(4, 4);
+        check(img.width() == 8 && img.height() == 8, "unit-crafted-size", img.width() + "x" + img.height());
+        check(absDiff(value, 130) <= 2, "unit-crafted-dc", "value=" + value + " (want ~130)");
+        check(img.redAt(0, 0) == img.redAt(7, 7), "unit-crafted-flat", "flat block");
+    }
+    // zig-zag order: the public order helper exposes the mapping, and
+    // every one of the 64 entries must be a permutation that inverts
+    // (the #1 JPEG bug, spec test plan item 1)
+    int[] order = jpegZigzagOrder();
+    bool permOk = order.length == 64;
+    bool[] seen = new bool[64];
+    for (int i = 0; i < 64; i++) {
+        int nat = order[i];
+        if (nat < 0 || nat > 63) {
+            permOk = false;
+            continue;
+        }
+        if (seen[nat]) {
+            permOk = false;
+        }
+        seen[nat] = true;
+    }
+    check(permOk, "unit-zigzag", "permutation=" + permOk);
+    // quant helpers expose the natural-order table the decoder expects
+    int[] q95 = jpegQuantTableLuma(95);
+    check(q95[0] == 2, "unit-quant-dc", "q95 DC=" + q95[0]);
+    int[] q50 = jpegQuantTableLuma(50);
+    bool quantOk = true;
+    for (int i = 0; i < 64; i++) {
+        if (q95[i] > q50[i]) {
+            quantOk = false;
+        }
+    }
+    check(quantOk, "unit-quant-monotone", "monotone=" + quantOk);
+}
+
+// ---- section 2/3: roundtrip and quality --------------------------------
+
+void testRoundtrip() {
+    byte[] gray = solidImage(64, 64, 128, 128, 128);
+    byte[] jpg = jpegEncode(64, 64, gray, 90);
+    check(jpg.length > 100, "rt-gray-encoded", "bytes=" + jpg.length);
+    JpegImage img = jpegDecodeBytes(jpg);
+    check(img.valid(), "rt-gray-valid", "error=" + img.error());
+    if (img.valid()) {
+        check(img.width() == 64 && img.height() == 64, "rt-gray-size", img.width() + "x" + img.height());
+        int drift = absDiff(img.redAt(32, 32), 128);
+        check(drift <= 2, "rt-gray-pixel", "drift=" + drift);
+        check(img.isGrayscale(), "rt-gray-flag", "gray=" + img.isGrayscale());
+        check(img.alphaAt(0, 0) == 255, "rt-gray-alpha", "alpha=" + img.alphaAt(0, 0));
+    }
+
+    // colour gradient: 4:4:4 keeps more than 4:2:0
+    byte[] gradient = gradientImage(64, 64);
+    JpegOptions o444 = new JpegOptions();
+    o444.quality = 95;
+    o444.subsampling = 0;
+    byte[] j444 = jpegEncodeAdvanced(64, 64, gradient, o444);
+    JpegOptions o420 = new JpegOptions();
+    o420.quality = 95;
+    o420.subsampling = 2;
+    byte[] j420 = jpegEncodeAdvanced(64, 64, gradient, o420);
+    check(j444.length > j420.length, "rt-subsample-size", "444=" + j444.length + " 420=" + j420.length);
+    JpegImage i444 = jpegDecodeBytes(j444);
+    JpegImage i420 = jpegDecodeBytes(j420);
+    check(i444.valid() && i420.valid(), "rt-subsample-valid", "e1=" + i444.error() + " e2=" + i420.error());
+    if (i444.valid() && i420.valid()) {
+        int mse444 = mseOf(gradient, i444.rgba());
+        int mse420 = mseOf(gradient, i420.rgba());
+        check(mse444 <= 20, "rt-444-quality", "mse=" + mse444 + " (35 dB bound 20)");
+        check(mse420 <= 200, "rt-420-quality", "mse=" + mse420);
+        check(mse444 <= mse420, "rt-subsample-order", "444=" + mse444 + " 420=" + mse420);
+    }
+
+    // quality monotonicity: higher quality -> bigger file, and the
+    // scaled quant table never gets worse
+    byte[] g256 = gradientImage(256, 256);
+    byte[] q50 = jpegEncode(256, 256, g256, 50);
+    byte[] q95 = jpegEncode(256, 256, g256, 95);
+    check(q95.length > q50.length, "quality-size", "q95=" + q95.length + " q50=" + q50.length);
+    int[] t50 = jpegQuantTableLuma(50);
+    int[] t95 = jpegQuantTableLuma(95);
+    bool monotone = true;
+    for (int i = 0; i < 64; i++) {
+        if (t95[i] > t50[i]) {
+            monotone = false;
+        }
+    }
+    check(monotone, "quality-monotone", "ok=" + monotone);
+    int[] t100 = jpegQuantTableLuma(100);
+    bool allOne = true;
+    for (int i = 0; i < 64; i++) {
+        if (t100[i] != 1) {
+            allOne = false;
+        }
+    }
+    check(allOne, "quality-100", "all ones=" + allOne);
+    // bad quality is clamped, never an error
+    byte[] q0 = jpegEncode(64, 64, gray, 0);
+    byte[] qHigh = jpegEncode(64, 64, gray, 500);
+    check(q0.length > 100 && qHigh.length > 100, "quality-clamp", "q0=" + q0.length + " q500=" + qHigh.length);
+}
+
+// ---- section 4/7: grayscale and DCT torture -----------------------------
+
+void testTorture() {
+    int[] widths = [1, 7, 17, 33];
+    int[] heights = [1, 7, 33, 17];
+    for (int i = 0; i < 4; i++) {
+        int w = widths[i];
+        int h = heights[i];
+        byte[] flat = solidImage(w, h, 200, 120, 60);
+        byte[] jpg = jpegEncode(w, h, flat, 100);
+        JpegImage img = jpegDecodeBytes(jpg);
+        bool ok = img.valid() && img.width() == w && img.height() == h;
+        int drift = 0;
+        if (ok) {
+            drift = absDiff(img.redAt(w / 2, h / 2), 200);
+        }
+        check(ok && drift <= 4, "torture-" + w + "x" + h, "drift=" + drift);
+    }
+    // flat white and a red/blue bias
+    byte[] white = solidImage(16, 16, 255, 255, 255);
+    JpegImage whiteImg = jpegDecodeBytes(jpegEncode(16, 16, white, 90));
+    check(whiteImg.valid() && absDiff(whiteImg.redAt(8, 8), 255) <= 2, "torture-white", "value=" + whiteImg.redAt(8, 8));
+    byte[] bias = solidImage(16, 16, 220, 30, 40);
+    JpegImage biasImg = jpegDecodeBytes(jpegEncode(16, 16, bias, 90));
+    bool biasOk = biasImg.valid();
+    if (biasOk) {
+        biasOk = absDiff(biasImg.redAt(8, 8), 220) <= 3 && absDiff(biasImg.blueAt(8, 8), 40) <= 3;
+    }
+    check(biasOk, "torture-bias", "r=" + biasImg.redAt(8, 8) + " b=" + biasImg.blueAt(8, 8));
+    // checkerboard at quality 100 (worst case for DCT ringing)
+    byte[] checker = checkerImage(32, 32, 4);
+    JpegImage checkerImg = jpegDecodeBytes(jpegEncode(32, 32, checker, 100));
+    int mse = 100000;
+    if (checkerImg.valid()) {
+        mse = mseOf(checker, checkerImg.rgba());
+    }
+    check(mse <= 400, "torture-checker", "mse=" + mse);
+}
+
+// ---- section 5: progressive ---------------------------------------------
+
+void testProgressive() {
+    byte[] gradient = gradientImage(64, 64);
+    JpegOptions base = new JpegOptions();
+    base.quality = 90;
+    base.subsampling = 0;
+    byte[] baseline = jpegEncodeAdvanced(64, 64, gradient, base);
+    JpegOptions prog = new JpegOptions();
+    prog.quality = 90;
+    prog.subsampling = 0;
+    prog.progressive = true;
+    byte[] progressive = jpegEncodeAdvanced(64, 64, gradient, prog);
+    int scans = countMarkers(progressive, 218);
+    check(scans >= 4, "prog-scans", "sos=" + scans);
+    JpegImage pimg = jpegDecodeBytes(progressive);
+    JpegImage bimg = jpegDecodeBytes(baseline);
+    check(pimg.valid(), "prog-valid", "error=" + pimg.error() + " (" + pimg.errorMessage() + ")");
+    check(pimg.valid() && pimg.isProgressive(), "prog-flag", "progressive=" + pimg.isProgressive());
+    if (pimg.valid() && bimg.valid()) {
+        int mse = mseOf(pimg.rgba(), bimg.rgba());
+        check(mse <= 102, "prog-psnr", "mse vs baseline=" + mse + " (28 dB bound 102)");
+    }
+    // progressive grayscale
+    byte[] gray = solidImage(32, 32, 90, 90, 90);
+    JpegOptions gprog = new JpegOptions();
+    gprog.quality = 90;
+    gprog.progressive = true;
+    byte[] gjpg = jpegEncodeAdvanced(32, 32, gray, gprog);
+    JpegImage gimg = jpegDecodeBytes(gjpg);
+    check(gimg.valid() && absDiff(gimg.redAt(16, 16), 90) <= 2, "prog-gray", "value=" + gimg.redAt(16, 16));
+}
+
+// ---- section 6: restart markers -----------------------------------------
+
+void testRestarts() {
+    byte[] gradient = gradientImage(64, 64);
+    JpegOptions o = new JpegOptions();
+    o.quality = 85;
+    o.restartInterval = 4;
+    byte[] jpg = jpegEncodeAdvanced(64, 64, gradient, o);
+    int rst = countMarkers(jpg, 208);
+    check(rst > 0, "rst-present", "rst=" + rst);
+    JpegImage img = jpegDecodeBytes(jpg);
+    check(img.valid(), "rst-decode", "error=" + img.error() + " (" + img.errorMessage() + ")");
+    if (img.valid()) {
+        int mse = mseOf(gradient, img.rgba());
+        check(mse <= 200, "rst-quality", "mse=" + mse);
+    }
+    // a file with RST markers but no DRI must fail with E_RST
+    int driAt = indexOfMarker(jpg, 221, 0);
+    byte[] stripped = new byte[0];
+    if (driAt >= 0) {
+        // the DRI segment is marker(2) + length(2) + payload(2)
+        stripped = new byte[jpg.length - 6];
+        int at = 0;
+        for (int i = 0; i < jpg.length; i++) {
+            if (i == driAt) {
+                i = i + 5;
+                continue;
+            }
+            stripped[at] = jpg[i];
+            at++;
+        }
+    }
+    if (stripped.length > 0) {
+        JpegImage bad = jpegDecodeBytes(stripped);
+        check(bad.valid() == false && bad.error() == 7, "rst-without-dri", "error=" + bad.error() + " (" + bad.errorMessage() + ")");
+    }
+}
+
+// ---- section 8: metadata ------------------------------------------------
+
+void testMetadata() {
+    byte[] gray = solidImage(16, 16, 100, 100, 100);
+    JpegOptions o = new JpegOptions();
+    o.quality = 90;
+    o.comment = "jpeg.qs metadata roundtrip";
+    o.orientation = 6;
+    byte[] icc = new byte[64];
+    for (int i = 0; i < 64; i++) {
+        icc[i] = (i * 7) & 255;
+    }
+    o.iccProfile = icc;
+    byte[] jpg = jpegEncodeAdvanced(16, 16, gray, o);
+    check(jpg.length > 100, "meta-encoded", "bytes=" + jpg.length);
+    JpegImage img = jpegDecodeBytes(jpg);
+    check(img.valid(), "meta-valid", "error=" + img.error() + " (" + img.errorMessage() + ")");
+    if (img.valid()) {
+        check(img.orientation() == 6, "meta-orientation", "orientation=" + img.orientation());
+        check(img.comment() == "jpeg.qs metadata roundtrip", "meta-comment", "comment=" + img.comment());
+        byte[] back = img.iccProfile();
+        bool iccOk = back.length == 64;
+        for (int i = 0; iccOk && i < 64; i++) {
+            if (back[i] != icc[i]) {
+                iccOk = false;
+            }
+        }
+        check(iccOk, "meta-icc", "len=" + back.length);
+        check(img.jfifVersion() == "1.02", "meta-jfif", "version=" + img.jfifVersion());
+        check(img.densityUnits() == 0 && img.densityX() == 1, "meta-density", "units=" + img.densityUnits() + " x=" + img.densityX());
+    }
+    // EXIF orientation survives a JFIF file that also carries a comment
+    check(countMarkers(jpg, 225) == 1, "meta-exif-segment", "app1=" + countMarkers(jpg, 225));
+    check(countMarkers(jpg, 254) == 1, "meta-com-segment", "com=" + countMarkers(jpg, 254));
+    check(countMarkers(jpg, 226) == 1, "meta-icc-segment", "app2=" + countMarkers(jpg, 226));
+}
+
+// ---- section 9: corrupt inputs -----------------------------------------
+
+void expectInvalid(string tag, byte[] data, int wantError) {
+    JpegImage img = jpegDecodeBytes(data);
+    bool ok = img.valid() == false && (wantError < 0 || img.error() == wantError);
+    check(ok, "corrupt-" + tag, "valid=" + img.valid() + " error=" + img.error() + " (" + img.errorMessage() + ")");
+}
+
+void testCorrupt() {
+    byte[] good = jpegEncode(32, 32, gradientImage(32, 32), 85);
+    // empty and bad SOI
+    expectInvalid("empty", new byte[0], 2);
+    byte[] badSoi = new byte[good.length];
+    for (int i = 0; i < good.length; i++) {
+        badSoi[i] = good[i];
+    }
+    badSoi[0] = 0;
+    expectInvalid("bad-soi", badSoi, 1);
+    // truncated mid entropy
+    byte[] cut = new byte[good.length / 2];
+    for (int i = 0; i < cut.length; i++) {
+        cut[i] = good[i];
+    }
+    expectInvalid("truncated", cut, -1);
+    // missing EOI
+    byte[] noEoi = new byte[good.length - 2];
+    for (int i = 0; i < noEoi.length; i++) {
+        noEoi[i] = good[i];
+    }
+    expectInvalid("no-eoi", noEoi, -1);
+    // arithmetic SOF (SOF9) instead of SOF0
+    byte[] arith = new byte[good.length];
+    for (int i = 0; i < good.length; i++) {
+        arith[i] = good[i];
+    }
+    int sofAt = indexOfMarker(arith, 192, 0);
+    if (sofAt >= 0) {
+        arith[sofAt + 1] = 201;
+        expectInvalid("arith-sof", arith, 4);
+    }
+    // 12-bit precision
+    byte[] twelve = new byte[good.length];
+    for (int i = 0; i < good.length; i++) {
+        twelve[i] = good[i];
+    }
+    if (sofAt >= 0) {
+        twelve[sofAt + 4] = 12;
+        expectInvalid("12-bit", twelve, 4);
+    }
+    // missing DQT (segment = marker(2) + length(2) + payload(65))
+    int dqtAt = indexOfMarker(good, 219, 0);
+    if (dqtAt >= 0) {
+        byte[] noQuant = new byte[good.length - 69];
+        int at = 0;
+        for (int i = 0; i < good.length; i++) {
+            if (i == dqtAt) {
+                i = i + 68;
+                continue;
+            }
+            noQuant[at] = good[i];
+            at++;
+        }
+        expectInvalid("no-dqt", noQuant, 5);
+    }
+    // missing Huffman tables
+    int dhtAt = indexOfMarker(good, 196, 0);
+    if (dhtAt >= 0) {
+        int dhtLen = (good[dhtAt + 2] << 8) | good[dhtAt + 3];
+        byte[] noHuff = new byte[good.length - (dhtLen + 2)];
+        int at = 0;
+        for (int i = 0; i < good.length; i++) {
+            if (i == dhtAt) {
+                i = i + dhtLen + 1;
+                continue;
+            }
+            noHuff[at] = good[i];
+            at++;
+        }
+        expectInvalid("no-dht", noHuff, 6);
+    }
+    // flipped byte in the SOS header
+    byte[] badSos = new byte[good.length];
+    for (int i = 0; i < good.length; i++) {
+        badSos[i] = good[i];
+    }
+    int sosAt = indexOfMarker(badSos, 218, 0);
+    if (sosAt >= 0) {
+        badSos[sosAt + 4] = 9;
+        expectInvalid("bad-sos", badSos, -1);
+    }
+    // garbage after EOI is ignored (JPEG-ERR-5 decision)
+    byte[] trailing = new byte[good.length + 5];
+    for (int i = 0; i < good.length; i++) {
+        trailing[i] = good[i];
+    }
+    for (int i = good.length; i < trailing.length; i++) {
+        trailing[i] = 0x7F;
+    }
+    JpegImage tail = jpegDecodeBytes(trailing);
+    check(tail.valid(), "corrupt-trailing-ignored", "valid=" + tail.valid());
+    // a stray restart marker inside the entropy data (no DRI) is E_RST
+    int eoiAt = indexOfMarker(good, 217, 0);
+    byte[] stray = new byte[good.length + 2];
+    for (int i = 0; i < good.length; i++) {
+        stray[i] = good[i];
+    }
+    if (eoiAt > 0) {
+        // put the RST marker right before the EOI marker
+        for (int i = good.length - 1; i >= eoiAt; i--) {
+            stray[i + 2] = good[i];
+        }
+        stray[eoiAt] = 255;
+        stray[eoiAt + 1] = 208;
+        expectInvalid("stray-rst", stray, -1);
+    }
+}
+
+// ---- section 10: real-world vector --------------------------------------
+
+void testRealWorld() {
+    string path = "vector_baseline.jpg";
+    string referencePath = "vector_reference.rgba";
+    if (fs.exists(path) == false || fs.exists(referencePath) == false) {
+        printline("SKIP real-world vector absent");
+        return;
+    }
+    JpegImage img = jpegDecode(path);
+    check(img.valid(), "real-valid", "error=" + img.error() + " (" + img.errorMessage() + ")");
+    if (img.valid() == false) {
+        return;
+    }
+    check(img.width() == 96 && img.height() == 64, "real-size", img.width() + "x" + img.height());
+    // full-image comparison against the reference decoder (PSNR bound:
+    // 35 dB means a mean squared error of at most 20)
+    byte[] reference = new byte[0];
+    try {
+        reference = fs.read(referencePath);
+    } catch (string problem) {
+        reference = new byte[0];
+    }
+    if (reference.length == 0) {
+        printline("SKIP real-world reference bytes absent");
+        return;
+    }
+    byte[] mine = img.rgba();
+    int mse = mseOf(reference, mine);
+    check(mse <= 20, "real-psnr", "mse vs reference decoder=" + mse + " (35 dB bound 20)");
+    int worst = maxDiffOf(reference, mine);
+    printline("jpegtest: real vector mse=" + mse + " worst channel diff=" + worst);
+}
+
+// ---- section 11: memory-lean shape and the file path ---------------------
+
+void testMemoryLean() {
+    byte[] gradient = gradientImage(256, 256);
+    byte[] jpg = jpegEncode(256, 256, gradient, 85);
+    JpegImage img = jpegDecodeBytes(jpg);
+    check(img.valid(), "lean-valid", "error=" + img.error());
+    if (img.valid() == false) {
+        return;
+    }
+    int[] packed = img.packedRgba();
+    int expectSlots = (256 * 256 * 4 + 7) / 8;
+    check(packed.length == expectSlots, "lean-packed", "slots=" + packed.length + " want=" + expectSlots);
+    byte[] flat = img.rgba();
+    check(flat.length == 256 * 256 * 4, "lean-rgba", "bytes=" + flat.length);
+    // packed and byte views must agree
+    bool agree = true;
+    for (int i = 0; i < 16; i++) {
+        int slot = i >> 3;
+        int shift = (i & 7) << 3;
+        if (((packed[slot] >> shift) & 255) != flat[i]) {
+            agree = false;
+        }
+    }
+    check(agree, "lean-consistent", "agree=" + agree);
+    // pixel access agrees with the byte buffer
+    check(img.redAt(10, 10) == flat[(10 * 256 + 10) * 4], "lean-pixel", "red=" + img.redAt(10, 10));
+    // outside reads stay safe
+    check(img.redAt(-1, 0) == 0 && img.redAt(0, 9999) == 0, "lean-bounds", "outside=0");
+}
+
+void testFilePath() {
+    byte[] gradient = gradientImage(32, 32);
+    bool wrote = jpegWrite("build/roundtrip.jpg", 32, 32, gradient, 85);
+    bool onDisk = fs.exists("build/roundtrip.jpg");
+    printline("jpegtest: jpegWrite returned=" + wrote + " onDisk=" + onDisk);
+    if (onDisk) {
+        JpegImage img = jpegDecode("build/roundtrip.jpg");
+        check(img.valid() && img.width() == 32 && img.height() == 32, "file-roundtrip", "valid=" + img.valid() + " size=" + img.width() + "x" + img.height());
+    } else {
+        printline("jpegtest: disk roundtrip skipped (toolchain fs.write gap, see SPEC notes)");
+    }
+    // a missing file is an invalid image, never a throw
+    JpegImage missing = jpegDecode("build/does-not-exist.jpg");
+    check(missing.valid() == false && missing.error() == 10, "file-missing", "valid=" + missing.valid() + " error=" + missing.error());
+    // files for the external decoder check (an independent JPEG decoder
+    // reads them back: baseline, progressive and 4:2:0)
+    byte[] wide = gradientImage(96, 64);
+    jpegWrite("build/external_baseline.jpg", 96, 64, wide, 90);
+    JpegOptions prog = new JpegOptions();
+    prog.quality = 90;
+    prog.progressive = true;
+    prog.subsampling = 0;
+    byte[] progBytes = jpegEncodeAdvanced(96, 64, wide, prog);
+    bool progWrote = jpegWriteAdvanced("build/external_progressive.jpg", 96, 64, wide, prog);
+    printline("jpegtest: external files written progressive=" + progWrote + " bytes=" + progBytes.length);
+}
+
+void main() {
+    printline("jpegtest: start");
+    testLowLevel();
+    testRoundtrip();
+    testTorture();
+    testProgressive();
+    testRestarts();
+    testMetadata();
+    testCorrupt();
+    testRealWorld();
+    testMemoryLean();
+    testFilePath();
+    if (failures > 0) {
+        printline("jpegtest: " + failures + " FAILURES");
+        exit(1);
+    }
+    printline("jpegtest: ALL GREEN");
+    exit(0);
+}

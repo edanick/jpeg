@@ -1,0 +1,22 @@
+{
+    name: "jpeg",
+    version: "0.1.0",
+    description: "Pure-Silver JPEG decoder and encoder (baseline + progressive, JFIF)",
+    author: "Silver",
+    copyright: "Copyright 2026 Silver",
+    type: "quicksilver",
+    entry: "src/jpeg.sr",
+    sources: [
+        "src/jpeg.sr",
+        "src/tables.sr",
+        "src/bitio.sr",
+        "src/huffman.sr",
+        "src/dct.sr",
+        "src/decode.sr",
+        "src/scan.sr",
+        "src/output.sr",
+        "src/preproc.sr",
+        "src/encode.sr"
+    ],
+    output: "build/jpeg.qs"
+}

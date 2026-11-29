@@ -1,0 +1,78 @@
+mod export jpeg;
+
+// jpeg.sr -- facade of the jpeg module: module declaration plus the index
+// and the bundle notes. This file carries NO logic, NO classes, and NO
+// free functions.
+//
+// The JPEG codec is pure Silver with zero native grants and no #on
+// regions: file bytes come from the compiler-builtin `fs` namespace
+// (fs.read / fs.write per DOCS 51/52). Compiled Silver has no garbage
+// collector, so the decode path is memory-lean from day one: planes and
+// the RGBA result live in packed int[] scratch (eight bytes per slot,
+// see output.sr) and rgba() materialises the byte[] lazily.
+//
+// Bundle model (same split as png-codec src/): every src/*.sr file
+// declares mod export jpeg, compilation merges all module items flat,
+// and cross-module calls resolve by bare name plus arity. Rule: every
+// top-level free-function name MUST stay globally unique across all
+// modules (all helpers here carry the jpeg prefix). Method names are
+// exempt (receiver-typed dispatch).
+//
+// Module index:
+//   tables.sr  (JPEG_ZIG zigzag + JPEG_NAT inverse, Annex K quant and
+//               Huffman standard tables, jpegQuantTableLuma/Chroma with
+//               the libjpeg quality scaling, jpegRound16)
+//   bitio.sr   (JpegBitReader: MSB-first bit reader with FF00 unstuffing
+//               and marker detection; JpegBitWriter: MSB-first writer
+//               with FF stuffing and one-bit padding)
+//   huffman.sr (canonical Huffman decode tables built from DHT counts and
+//               symbols, plus optimal length-limited table generation for
+//               the encoder: jpegHuffLengths, jpegHuffCodes)
+//   dct.sr     (jpegAsr arithmetic shift, jpegDescale, jpegFdctQuant
+//               float forward DCT + quantizer, jpegIdct integer ISLOW
+//               inverse DCT, the hardcoded DCT cosine table)
+//   decode.sr  (JpegImage RGBA handle, jpegDecodeBytes marker walk +
+//               tables + metadata, jpegDecode file entry)
+//   scan.sr    (entropy scan decoding: baseline sequential blocks,
+//               progressive DC/AC first+refine scans with EOB runs,
+//               restart marker sync, successive approximation checks)
+//   output.sr  (dequant + IDCT + level shift into packed sample planes,
+//               nearest chroma upsampling, YCbCr->RGB BT.601, packed
+//               RGBA assembly, edge crop to SOF dimensions)
+//   preproc.sr (encoder front half: RGB->YCbCr BT.601, box chroma
+//               subsampling 4:4:4/4:2:2/4:2:0, edge pad, forward DCT +
+//               quantize into per-component coefficient storage)
+//   encode.sr  (encoder back half + entries: JpegOptions, DQT/DHT/SOF/
+//               SOS segment writer, baseline + progressive entropy
+//               encoding with per-scan optimized Huffman tables,
+//               restart emission, metadata segments, jpegEncode/
+//               jpegEncodeAdvanced/jpegWrite/jpegWriteAdvanced)
+//
+// Style rules: machine state is private plus short (comps, mcusX, bitBuf,
+// lastDc); every public signature uses full words (width, height, rgba,
+// path, data, quality, options, errorCode, errorText) with x/y always
+// short; loops are for (int i = 0; i < n; i++) with i++; failure states
+// are carried as error codes on result objects, never throws.
+//
+// STATE LAYOUT NOTE. Silver copies object references and nested arrays
+// when they are pulled out of an array (arr[i] copies, arr[i].field
+// does not), so every structure that crosses a function boundary lives
+// in flat primitive parallel arrays and is reached chained
+// (st.compPlane[c][slot]). Parameters alias normally. This is the
+// reason the codec keeps component data, Huffman tables and sample
+// planes as int[] rows instead of arrays of objects.
+//
+// TOOLCHAIN NOTE. The std math helpers (math.cos, math.floor, math.min)
+// are native-backed and return 0 under silverc without import grants,
+// which this library does not add: the DCT cosine table is therefore
+// hardcoded (dct.sr) and every rounding helper is written in plain
+// integer arithmetic.
+//
+// RUN-MODE NOTE. The compiled runtime is the proof target (like
+// png-codec S5): the Silver interpreter mis-evaluates some
+// array-element assignments (an array-element read inside a callee
+// feeds a store into another array as 0), which the codec hits in the
+// entropy sink. The fault is in the runtime, not here -- the encoder's
+// symbols, Huffman tables and coefficients are identical in both
+// runtimes. See SPEC.md §18 for the reproducer.
+

@@ -1,0 +1,792 @@
+mod export jpeg;
+
+// decode.sr -- JPEG container walk (marker parsing, tables, metadata)
+// plus the public JpegImage result type and the decode entry points.
+//
+// WALK. SOI must be first (JPEG-REF-3). Segments after it are TLV per
+// JPEG-WIRE-5: length covers the payload, < 2 or past EOF is
+// E_TRUNCATED. Unknown markers are skipped by length and never affect
+// decoding (JPEG-DEC-0). One SOF is required (JPEG-DEC-4..6), DQT/DHT
+// must exist before the scan that uses them, DAC and the lossless /
+// arithmetic SOF variants are rejected cleanly (JPEG-REF-1), and after
+// the scan the entropy reader hands control back at the next marker.
+// Bytes after EOI are ignored (JPEG-ERR-5 decision, §14.8).
+//
+// METADATA. JFIF APP0 density/version (JPEG-DEC-1), APP1 Exif
+// orientation / colorSpace / ISO / GPS raw (JPEG-DEC-11, both TIFF
+// endians, unknown tags skipped), APP2 ICC chunks stitched by sequence,
+// COM comment, APP14 Adobe transform for RGB detection. Metadata never
+// fails a decode (JPEG-ERR-3).
+//
+// CAPS (§14.7 decision): width/height <= 65535 (the format's own limit),
+// total <= 256M pixels, <= 1000 scans -- each a clean E_BAD_SOF, never
+// an unbounded allocation.
+//
+// STATE LAYOUT. Silver copies object references and nested arrays when
+// they are extracted out of an array, so every piece of cross-function
+// state lives in flat primitive parallel arrays (component fields,
+// Huffman tables, sample planes, coefficient stores) and is reached
+// chained (st.compPlane[c][slot]). Object classes stay local-only.
+
+int jpegCeilDiv(int value, int divisor) {
+    return (value + divisor - 1) / divisor;
+}
+
+int jpegReadU16(byte[] data, int at) {
+    return (data[at] << 8) | data[at + 1];
+}
+
+// ASCII-safe byte[] -> string (metadata only; never reinterprets).
+string jpegBytesToText(byte[] data, int start, int count) {
+    string out = "";
+    int end = start + count;
+    if (end > data.length) {
+        end = data.length;
+    }
+    for (int i = start; i < end; i++) {
+        int b = data[i];
+        if (b == 9 || b == 10 || b == 13 || (b >= 32 && b <= 126)) {
+            out = out + char(b);
+        }
+    }
+    return out;
+}
+
+class JpegMeta {
+    public bool progFlag;
+    public bool grayFlag;
+    public bool rgbFlag;
+    public int orientationVal;
+    public int colorSpaceVal;
+    public int isoVal;
+    public byte[] gpsBytes;
+    public byte[] iccBytes;
+    public string commentText;
+    public int densityXVal;
+    public int densityYVal;
+    public int densityUnitsVal;
+    public int jfifMajor;
+    public int jfifMinor;
+
+    construct() {
+        this.progFlag = false;
+        this.grayFlag = false;
+        this.rgbFlag = false;
+        this.orientationVal = 1;
+        this.colorSpaceVal = -1;
+        this.isoVal = 0;
+        this.gpsBytes = new byte[0];
+        this.iccBytes = new byte[0];
+        this.commentText = "";
+        this.densityXVal = 1;
+        this.densityYVal = 1;
+        this.densityUnitsVal = 0;
+        this.jfifMajor = 0;
+        this.jfifMinor = 0;
+    }
+}
+
+class JpegDecoderState {
+    public byte[] data;
+    public int dataLen;
+    public int pos;
+    public int width;
+    public int height;
+    public int compCount;
+    public int hmax;
+    public int vmax;
+    public int mcusX;
+    public int mcusY;
+    public int[] compId;
+    public int[] compH;
+    public int[] compV;
+    public int[] compTq;
+    public int[] compDcPred;
+    public int[] compPlaneW;
+    public int[] compPlaneH;
+    public int[] compRealW;
+    public int[] compRealH;
+    public int[] compStrideBlocks;
+    public int[] compRealBlockCols;
+    public int[] compRealBlockRows;
+    public int[][] compPlane;
+    public int[][] compCoeff;
+    public int[] lastAl;
+    public int[] qtab;
+    public bool[] qtabSeen;
+    public int[] huffMincode;
+    public int[] huffMaxcode;
+    public int[] huffValptr;
+    public int[] huffVals;
+    public int[] huffTotal;
+    public bool[] huffPresent;
+    public int restartInterval;
+    public bool progFlag;
+    public bool sawFrame;
+    public bool sawScan;
+    public int scanCount;
+    public int errCode;
+    public string errText;
+    public JpegMeta meta;
+
+    construct(byte[] inputData) {
+        this.data = inputData;
+        this.dataLen = inputData.length;
+        this.pos = 0;
+        this.width = 0;
+        this.height = 0;
+        this.compCount = 0;
+        this.hmax = 1;
+        this.vmax = 1;
+        this.mcusX = 0;
+        this.mcusY = 0;
+        this.compId = new int[4];
+        this.compH = new int[4];
+        this.compV = new int[4];
+        this.compTq = new int[4];
+        this.compDcPred = new int[4];
+        this.compPlaneW = new int[4];
+        this.compPlaneH = new int[4];
+        this.compRealW = new int[4];
+        this.compRealH = new int[4];
+        this.compStrideBlocks = new int[4];
+        this.compRealBlockCols = new int[4];
+        this.compRealBlockRows = new int[4];
+        this.compPlane = [new int[0], new int[0], new int[0], new int[0]];
+        this.compCoeff = [new int[0], new int[0], new int[0], new int[0]];
+        this.lastAl = new int[4 * 64];
+        for (int i = 0; i < 4 * 64; i++) {
+            this.lastAl[i] = -1;
+        }
+        this.qtab = new int[256];
+        this.qtabSeen = [false, false, false, false];
+        this.huffMincode = new int[8 * 17];
+        this.huffMaxcode = new int[8 * 17];
+        this.huffValptr = new int[8 * 17];
+        this.huffVals = new int[8 * 256];
+        this.huffTotal = new int[8];
+        this.huffPresent = [false, false, false, false, false, false, false, false];
+        this.restartInterval = 0;
+        this.progFlag = false;
+        this.sawFrame = false;
+        this.sawScan = false;
+        this.scanCount = 0;
+        this.errCode = 0;
+        this.errText = "";
+        this.meta = new JpegMeta();
+    }
+}
+
+int jpegFail(JpegDecoderState st, int code, string message) {
+    st.errCode = code;
+    st.errText = message;
+    return code;
+}
+
+class JpegImage {
+    private int imgWidth;
+    private int imgHeight;
+    private int[] pk;
+    private byte[] pixels;
+    private bool okFlag;
+    private int errCode;
+    private string errText;
+    private JpegMeta meta;
+
+    construct(int width, int height, int[] packed, int errorCode, string errorText) {
+        if (width < 0) { width = 0; }
+        if (height < 0) { height = 0; }
+        this.imgWidth = width;
+        this.imgHeight = height;
+        this.pk = packed;
+        this.pixels = new byte[0];
+        this.errCode = errorCode;
+        this.errText = errorText;
+        this.meta = new JpegMeta();
+        if (errorCode == 0) {
+            this.okFlag = true;
+        } else {
+            this.okFlag = false;
+        }
+    }
+
+    public void adoptMeta(JpegMeta meta) {
+        this.meta = meta;
+    }
+
+    public int width() { return this.imgWidth; }
+
+    public int height() { return this.imgHeight; }
+
+    public bool valid() { return this.okFlag; }
+
+    public int error() { return this.errCode; }
+
+    public string errorMessage() { return this.errText; }
+
+    public bool isProgressive() { return this.meta.progFlag; }
+
+    public bool isGrayscale() { return this.meta.grayFlag; }
+
+    public int orientation() { return this.meta.orientationVal; }
+
+    public int colorSpace() { return this.meta.colorSpaceVal; }
+
+    public int exposureISO() { return this.meta.isoVal; }
+
+    public byte[] gpsRaw() { return this.meta.gpsBytes; }
+
+    public byte[] iccProfile() { return this.meta.iccBytes; }
+
+    public string comment() { return this.meta.commentText; }
+
+    public int densityX() { return this.meta.densityXVal; }
+
+    public int densityY() { return this.meta.densityYVal; }
+
+    public int densityUnits() { return this.meta.densityUnitsVal; }
+
+    public string jfifVersion() {
+        if (this.meta.jfifMajor == 0) {
+            return "";
+        }
+        return this.meta.jfifMajor + "." + (this.meta.jfifMinor < 10 ? "0" : "") + this.meta.jfifMinor;
+    }
+
+    // RGBA byte stream, built lazily from the packed form: callers that
+    // only need per-pixel reads or packedRgba() never pay the byte[]
+    // cost (memory-lean path, cf. png-codec S.S4.1).
+    public byte[] rgba() {
+        if (this.okFlag && this.pixels.length == 0) {
+            int n = this.imgWidth * this.imgHeight * 4;
+            byte[] b = new byte[n];
+            for (int i = 0; i < n; i++) {
+                b[i] = (this.pk[i >> 3] >> ((i & 7) << 3)) & 255;
+            }
+            this.pixels = b;
+        }
+        return this.pixels;
+    }
+
+    // RGBA packed two pixels per int slot (byte stream order preserved:
+    // byte i lives in bits 8*(i%8) of slot i/8) -- the R8G8B8A8 upload
+    // layout, and the memory-lean primary form of a decoded image.
+    public int[] packedRgba() {
+        return this.pk;
+    }
+
+    private int byteAt(int i) {
+        return (this.pk[i >> 3] >> ((i & 7) << 3)) & 255;
+    }
+
+    public int redAt(int x, int y) {
+        if (x < 0 || y < 0 || x >= this.imgWidth || y >= this.imgHeight) { return 0; }
+        return this.byteAt((y * this.imgWidth + x) * 4);
+    }
+
+    public int greenAt(int x, int y) {
+        if (x < 0 || y < 0 || x >= this.imgWidth || y >= this.imgHeight) { return 0; }
+        return this.byteAt((y * this.imgWidth + x) * 4 + 1);
+    }
+
+    public int blueAt(int x, int y) {
+        if (x < 0 || y < 0 || x >= this.imgWidth || y >= this.imgHeight) { return 0; }
+        return this.byteAt((y * this.imgWidth + x) * 4 + 2);
+    }
+
+    public int alphaAt(int x, int y) {
+        if (x < 0 || y < 0 || x >= this.imgWidth || y >= this.imgHeight) { return 0; }
+        return 255;
+    }
+
+    public int pixelAt(int x, int y) {
+        if (x < 0 || y < 0 || x >= this.imgWidth || y >= this.imgHeight) { return 0; }
+        int at = (y * this.imgWidth + x) * 4;
+        return (this.byteAt(at) << 24) | (this.byteAt(at + 1) << 16) | (this.byteAt(at + 2) << 8) | 255;
+    }
+}
+
+JpegImage jpegInvalidImage(int errorCode, string errorText) {
+    return new JpegImage(0, 0, new int[0], errorCode, errorText);
+}
+
+// ---- marker payload parsers -------------------------------------------
+
+void jpegParseApp0(JpegDecoderState st, int start, int count) {
+    if (count < 14) { return; }
+    byte[] d = st.data;
+    bool jfif = d[start] == 0x4A && d[start + 1] == 0x46 && d[start + 2] == 0x49 && d[start + 3] == 0x46 && d[start + 4] == 0;
+    if (jfif) {
+        st.meta.jfifMajor = d[start + 5];
+        st.meta.jfifMinor = d[start + 6];
+        st.meta.densityUnitsVal = d[start + 7];
+        st.meta.densityXVal = jpegReadU16(d, start + 8);
+        st.meta.densityYVal = jpegReadU16(d, start + 10);
+        return;
+    }
+    bool jfxx = d[start] == 0x4A && d[start + 1] == 0x46 && d[start + 2] == 0x58 && d[start + 3] == 0x58 && d[start + 4] == 0;
+    if (jfxx) {
+        // §14.5 decision: JFXX extensions are rejected, not skipped.
+        jpegFail(st, 4, "JFXX APP0 not supported");
+    }
+    // Any other APP0 (vendor identifiers) is skipped.
+}
+
+int jpegExifU16(byte[] d, int at, bool littleEndian) {
+    if (littleEndian) {
+        return d[at] | (d[at + 1] << 8);
+    }
+    return (d[at] << 8) | d[at + 1];
+}
+
+int jpegExifU32(byte[] d, int at, bool littleEndian) {
+    if (littleEndian) {
+        return d[at] | (d[at + 1] << 8) | (d[at + 2] << 16) | (d[at + 3] << 24);
+    }
+    return (d[at] << 24) | (d[at + 1] << 16) | (d[at + 2] << 8) | d[at + 3];
+}
+
+// One integer value out of an IFD entry (types 3 SHORT / 4 LONG).
+int jpegExifIntValue(byte[] d, int entryAt, bool littleEndian) {
+    int fieldType = jpegExifU16(d, entryAt + 2, littleEndian);
+    int count = jpegExifU32(d, entryAt + 4, littleEndian);
+    if (count != 1) { return -1; }
+    if (fieldType == 3) {
+        return jpegExifU16(d, entryAt + 8, littleEndian);
+    }
+    if (fieldType == 4) {
+        return jpegExifU32(d, entryAt + 8, littleEndian);
+    }
+    return -1;
+}
+
+void jpegParseExifIfd(JpegDecoderState st, byte[] d, int ifdAt, int tiffStart, int tiffEnd, bool littleEndian, bool exifIfd) {
+    if (ifdAt < tiffStart || ifdAt + 2 > tiffEnd) { return; }
+    int entries = jpegExifU16(d, ifdAt, littleEndian);
+    if (entries > 256) { entries = 256; }
+    for (int e = 0; e < entries; e++) {
+        int entryAt = ifdAt + 2 + e * 12;
+        if (entryAt + 12 > tiffEnd) { return; }
+        int tag = jpegExifU16(d, entryAt, littleEndian);
+        if (exifIfd) {
+            if (tag == 0xA001) {
+                int v = jpegExifIntValue(d, entryAt, littleEndian);
+                if (v >= 0) { st.meta.colorSpaceVal = v; }
+            } else {
+                if (tag == 0x8827) {
+                    int v = jpegExifIntValue(d, entryAt, littleEndian);
+                    if (v >= 0) { st.meta.isoVal = v; }
+                }
+            }
+        } else {
+            if (tag == 0x0112) {
+                int v = jpegExifIntValue(d, entryAt, littleEndian);
+                if (v >= 0) { st.meta.orientationVal = v; }
+            } else {
+                if (tag == 0x8769) {
+                    int sub = jpegExifU32(d, entryAt + 8, littleEndian);
+                    jpegParseExifIfd(st, d, tiffStart + sub, tiffStart, tiffEnd, littleEndian, true);
+                } else {
+                    if (tag == 0x8825) {
+                        int gpsAt = tiffStart + jpegExifU32(d, entryAt + 8, littleEndian);
+                        if (gpsAt >= tiffStart && gpsAt + 2 <= tiffEnd) {
+                            int gpsEntries = jpegExifU16(d, gpsAt, littleEndian);
+                            if (gpsEntries > 64) { gpsEntries = 64; }
+                            int rawLen = 2 + gpsEntries * 12 + 4;
+                            if (gpsAt + rawLen <= tiffEnd) {
+                                byte[] raw = new byte[rawLen];
+                                for (int i = 0; i < rawLen; i++) {
+                                    raw[i] = d[gpsAt + i];
+                                }
+                                st.meta.gpsBytes = raw;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+void jpegParseApp1(JpegDecoderState st, int start, int count) {
+    if (count < 6) { return; }
+    byte[] d = st.data;
+    bool exif = d[start] == 0x45 && d[start + 1] == 0x78 && d[start + 2] == 0x69 && d[start + 3] == 0x66 && d[start + 4] == 0 && d[start + 5] == 0;
+    if (exif == false) { return; }
+    int tiffStart = start + 6;
+    int tiffEnd = start + count;
+    if (tiffStart + 8 > tiffEnd) { return; }
+    bool littleEndian = d[tiffStart] == 0x49 && d[tiffStart + 1] == 0x49;
+    bool bigEndian = d[tiffStart] == 0x4D && d[tiffStart + 1] == 0x4D;
+    if (littleEndian == false && bigEndian == false) { return; }
+    int ifdOffset = jpegExifU32(d, tiffStart + 4, littleEndian);
+    jpegParseExifIfd(st, d, tiffStart + ifdOffset, tiffStart, tiffEnd, littleEndian, false);
+}
+
+// ICC chunks stay references into the input buffer; stitching happens
+// once at EOI so no per-chunk copies are kept.
+int[] JPEG_ICC_SEQ = new int[256];
+int[] JPEG_ICC_AT = new int[256];
+int[] JPEG_ICC_LEN = new int[256];
+int[] JPEG_ICC_COUNT = [0];
+int[] JPEG_ICC_TOTAL = [0];
+
+void jpegParseApp2(JpegDecoderState st, int start, int count) {
+    if (count < 14) { return; }
+    byte[] d = st.data;
+    if (d[start] != 0x49 || d[start + 1] != 0x43 || d[start + 2] != 0x43 || d[start + 3] != 0x5F) { return; }
+    if (d[start + 4] != 0x50 || d[start + 5] != 0x52 || d[start + 6] != 0x4F || d[start + 7] != 0x46) { return; }
+    if (d[start + 8] != 0x49 || d[start + 9] != 0x4C || d[start + 10] != 0x45 || d[start + 11] != 0) { return; }
+    int seq = d[start + 12];
+    int total = d[start + 13];
+    if (seq < 1 || total < 1 || seq > total) { return; }
+    int count2 = JPEG_ICC_COUNT[0];
+    if (count2 >= 256) { return; }
+    JPEG_ICC_SEQ[count2] = seq;
+    JPEG_ICC_AT[count2] = start + 14;
+    JPEG_ICC_LEN[count2] = count - 14;
+    JPEG_ICC_COUNT[0] = count2 + 1;
+    if (total > JPEG_ICC_TOTAL[0]) {
+        JPEG_ICC_TOTAL[0] = total;
+    }
+}
+
+void jpegAssembleIcc(JpegDecoderState st) {
+    int chunks = JPEG_ICC_COUNT[0];
+    int total = JPEG_ICC_TOTAL[0];
+    if (chunks == 0) { return; }
+    int totalLen = 0;
+    for (int s = 1; s <= total; s++) {
+        for (int i = 0; i < chunks; i++) {
+            if (JPEG_ICC_SEQ[i] == s) {
+                totalLen = totalLen + JPEG_ICC_LEN[i];
+                break;
+            }
+        }
+    }
+    byte[] out = new byte[totalLen];
+    int at = 0;
+    for (int s = 1; s <= total; s++) {
+        for (int i = 0; i < chunks; i++) {
+            if (JPEG_ICC_SEQ[i] == s) {
+                for (int k = 0; k < JPEG_ICC_LEN[i]; k++) {
+                    out[at] = st.data[JPEG_ICC_AT[i] + k];
+                    at++;
+                }
+                break;
+            }
+        }
+    }
+    st.meta.iccBytes = out;
+    JPEG_ICC_COUNT[0] = 0;
+    JPEG_ICC_TOTAL[0] = 0;
+}
+
+// Adobe APP14 transform byte, -1 when no Adobe marker was seen.
+int[] JPEG_ADOBE_TRANSFORM = [-1];
+
+void jpegParseApp14(JpegDecoderState st, int start, int count) {
+    if (count < 12) { return; }
+    byte[] d = st.data;
+    bool adobe = d[start] == 0x41 && d[start + 1] == 0x64 && d[start + 2] == 0x6F && d[start + 3] == 0x62 && d[start + 4] == 0x65;
+    if (adobe == false) { return; }
+    // transform 0 with 3 components = RGB (§4.2); stored, applied at SOF.
+    JPEG_ADOBE_TRANSFORM[0] = d[start + 11];
+}
+
+void jpegParseCom(JpegDecoderState st, int start, int count) {
+    if (st.meta.commentText == "") {
+        st.meta.commentText = jpegBytesToText(st.data, start, count);
+    }
+}
+
+int jpegParseDqt(JpegDecoderState st, int start, int count) {
+    byte[] d = st.data;
+    int at = start;
+    int end = start + count;
+    while (at < end) {
+        int pqTq = d[at];
+        at++;
+        int pq = pqTq >> 4;
+        int tq = pqTq & 15;
+        if (pq > 1) { return jpegFail(st, 2, "bad DQT precision"); }
+        if (tq > 3) { return jpegFail(st, 2, "bad DQT table id"); }
+        int tableBase = tq * 64;
+        if (pq == 0) {
+            if (at + 64 > end) { return jpegFail(st, 2, "truncated DQT"); }
+            for (int i = 0; i < 64; i++) {
+                // de-zigzag into natural order (JPEG-DEC-8)
+                st.qtab[tableBase + JPEG_ZIG[i]] = d[at];
+                at++;
+            }
+        } else {
+            if (at + 128 > end) { return jpegFail(st, 2, "truncated DQT"); }
+            for (int i = 0; i < 64; i++) {
+                st.qtab[tableBase + JPEG_ZIG[i]] = jpegReadU16(d, at);
+                at = at + 2;
+            }
+        }
+        st.qtabSeen[tq] = true;
+    }
+    return 0;
+}
+
+int jpegParseDht(JpegDecoderState st, int start, int count) {
+    byte[] d = st.data;
+    int at = start;
+    int end = start + count;
+    int[] counts = new int[17];
+    int[] symbols = new int[256];
+    while (at < end) {
+        int tcTh = d[at];
+        at++;
+        int tc = tcTh >> 4;
+        int th = tcTh & 15;
+        if (tc > 1) { return jpegFail(st, 6, "bad DHT class"); }
+        if (th > 3) { return jpegFail(st, 6, "bad DHT table id"); }
+        if (at + 16 > end) { return jpegFail(st, 2, "truncated DHT"); }
+        counts[0] = 0;
+        int total = 0;
+        for (int i = 1; i <= 16; i++) {
+            counts[i] = d[at];
+            total = total + counts[i];
+            at++;
+        }
+        if (total < 1 || total > 256) { return jpegFail(st, 6, "bad DHT symbol count"); }
+        if (at + total > end) { return jpegFail(st, 2, "truncated DHT symbols"); }
+        for (int i = 0; i < total; i++) {
+            symbols[i] = d[at];
+            at++;
+        }
+        int slot = tc * 4 + th;
+        bool built = jpegHuffBuildFlat(st.huffMincode, st.huffMaxcode, st.huffValptr, st.huffVals, st.huffTotal, st.huffPresent, slot, counts, symbols, total);
+        if (built == false) {
+            return jpegFail(st, 6, "bad DHT code table");
+        }
+    }
+    return 0;
+}
+
+int jpegParseSof(JpegDecoderState st, int start, int count, bool progressive) {
+    if (st.sawFrame) { return jpegFail(st, 3, "multiple SOF segments"); }
+    byte[] d = st.data;
+    if (count < 6) { return jpegFail(st, 3, "bad SOF length"); }
+    int precision = d[start];
+    if (precision != 8) { return jpegFail(st, 4, "only 8-bit samples supported"); }
+    int height = jpegReadU16(d, start + 1);
+    int width = jpegReadU16(d, start + 3);
+    if (height == 0) { return jpegFail(st, 3, "zero height (DNL) not supported"); }
+    if (width == 0) { return jpegFail(st, 3, "zero width"); }
+    if (width > 65535 || height > 65535) { return jpegFail(st, 3, "dimensions too large"); }
+    if (width * height > 268435456) { return jpegFail(st, 3, "image too large (pixel cap)"); }
+    int n = d[start + 5];
+    if (n != 1 && n != 3) { return jpegFail(st, 4, "unsupported component count"); }
+    if (count < 6 + n * 3) { return jpegFail(st, 3, "bad SOF length"); }
+    st.width = width;
+    st.height = height;
+    st.compCount = n;
+    st.progFlag = progressive;
+    st.meta.progFlag = progressive;
+    st.meta.grayFlag = n == 1;
+    st.hmax = 1;
+    st.vmax = 1;
+    for (int i = 0; i < n; i++) {
+        int at = start + 6 + i * 3;
+        int id = d[at];
+        int hsamp = d[at + 1] >> 4;
+        int vsamp = d[at + 1] & 15;
+        int tq = d[at + 2];
+        if (hsamp < 1 || hsamp > 4 || vsamp < 1 || vsamp > 4) {
+            return jpegFail(st, 3, "bad sampling factors");
+        }
+        if (tq > 3) { return jpegFail(st, 3, "bad quant table id"); }
+        st.compId[i] = id;
+        st.compH[i] = hsamp;
+        st.compV[i] = vsamp;
+        st.compTq[i] = tq;
+        st.compDcPred[i] = 0;
+        if (hsamp > st.hmax) { st.hmax = hsamp; }
+        if (vsamp > st.vmax) { st.vmax = vsamp; }
+    }
+    // Adobe transform=0 or R/G/B component ids select RGB (§4.2).
+    if (n == 3) {
+        if (JPEG_ADOBE_TRANSFORM[0] == 0) {
+            st.meta.rgbFlag = true;
+        } else {
+            if (JPEG_ADOBE_TRANSFORM[0] == -1 && st.compId[0] == 82 && st.compId[1] == 71 && st.compId[2] == 66) {
+                st.meta.rgbFlag = true;
+            }
+        }
+    }
+    st.mcusX = jpegCeilDiv(width, st.hmax * 8);
+    st.mcusY = jpegCeilDiv(height, st.vmax * 8);
+    for (int i = 0; i < n; i++) {
+        int strideBlocks = st.mcusX * st.compH[i];
+        int strideRows = st.mcusY * st.compV[i];
+        st.compStrideBlocks[i] = strideBlocks;
+        st.compPlaneW[i] = strideBlocks * 8;
+        st.compPlaneH[i] = strideRows * 8;
+        st.compRealW[i] = jpegCeilDiv(width * st.compH[i], st.hmax);
+        st.compRealH[i] = jpegCeilDiv(height * st.compV[i], st.vmax);
+        st.compRealBlockCols[i] = jpegCeilDiv(st.compRealW[i], 8);
+        st.compRealBlockRows[i] = jpegCeilDiv(st.compRealH[i], 8);
+        int planeSlots = jpegCeilDiv(st.compPlaneW[i] * st.compPlaneH[i], 8);
+        int[] plane = new int[planeSlots];
+        // Zero explicitly: padded edges must read as 0 if never written.
+        for (int k = 0; k < planeSlots; k++) {
+            plane[k] = 0;
+        }
+        st.compPlane[i] = plane;
+        st.compCoeff[i] = new int[0];
+    }
+    st.sawFrame = true;
+    return 0;
+}
+
+// ---- the walk ---------------------------------------------------------
+
+public JpegImage jpegDecodeBytes(byte[] data) {
+    if (data.length < 2) { return jpegInvalidImage(2, "empty input"); }
+    if (data[0] != 0xFF || data[1] != 0xD8) { return jpegInvalidImage(1, "bad SOI"); }
+    JPEG_ADOBE_TRANSFORM[0] = -1;
+    JPEG_ICC_COUNT[0] = 0;
+    JPEG_ICC_TOTAL[0] = 0;
+    JpegDecoderState st = new JpegDecoderState(data);
+    st.pos = 2;
+    bool done = false;
+    while (done == false) {
+        if (st.errCode != 0) { break; }
+        // skip 0xFF fill bytes before the marker (JPEG-DEC-16)
+        while (st.pos + 1 < st.dataLen && data[st.pos] == 0xFF && data[st.pos + 1] == 0xFF) {
+            st.pos++;
+        }
+        if (st.pos + 1 >= st.dataLen) {
+            jpegFail(st, 9, "missing EOI");
+            break;
+        }
+        if (data[st.pos] != 0xFF) {
+            jpegFail(st, 8, "stray byte between markers");
+            break;
+        }
+        int marker = data[st.pos + 1];
+        st.pos = st.pos + 2;
+        if (marker == 0xD9) {
+            done = true;
+            break;
+        }
+        if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
+            // standalone markers: TEM is skipped; RST outside a scan is
+            // an error (restart markers belong to entropy data)
+            if (marker != 0x01) {
+                jpegFail(st, 7, "restart marker outside scan");
+            }
+            continue;
+        }
+        if (st.pos + 2 > st.dataLen) {
+            jpegFail(st, 2, "truncated marker length");
+            break;
+        }
+        int segLen = jpegReadU16(data, st.pos);
+        if (segLen < 2) {
+            jpegFail(st, 2, "bad segment length");
+            break;
+        }
+        if (st.pos + segLen > st.dataLen) {
+            jpegFail(st, 2, "truncated segment");
+            break;
+        }
+        int payload = st.pos + 2;
+        int payloadLen = segLen - 2;
+        if (marker == 0xE0) {
+            jpegParseApp0(st, payload, payloadLen);
+        } else {
+            if (marker == 0xE1) {
+                jpegParseApp1(st, payload, payloadLen);
+            } else {
+                if (marker == 0xE2) {
+                    jpegParseApp2(st, payload, payloadLen);
+                } else {
+                    if (marker == 0xEE) {
+                        jpegParseApp14(st, payload, payloadLen);
+                    } else {
+                        if (marker == 0xFE) {
+                            jpegParseCom(st, payload, payloadLen);
+                        } else {
+                            if (marker == 0xDB) {
+                                jpegParseDqt(st, payload, payloadLen);
+                            } else {
+                                if (marker == 0xC4) {
+                                    jpegParseDht(st, payload, payloadLen);
+                                } else {
+                                    if (marker == 0xDD) {
+                                        if (payloadLen < 2) {
+                                            jpegFail(st, 2, "truncated DRI");
+                                        } else {
+                                            st.restartInterval = jpegReadU16(data, payload);
+                                        }
+                                    } else {
+                                        if (marker == 0xCC) {
+                                            jpegFail(st, 4, "arithmetic coding not supported");
+                                        } else {
+                                            if (marker == 0xC0 || marker == 0xC1 || marker == 0xC2) {
+                                                jpegParseSof(st, payload, payloadLen, marker == 0xC2);
+                                            } else {
+                                                if (marker == 0xC3 || (marker >= 0xC5 && marker <= 0xC7) || (marker >= 0xC9 && marker <= 0xCB) || (marker >= 0xCD && marker <= 0xCF)) {
+                                                    jpegFail(st, 4, "lossless or arithmetic SOF not supported");
+                                                } else {
+                                                    if (marker == 0xC8) {
+                                                        jpegFail(st, 4, "arithmetic SOF not supported");
+                                                    }
+                                                    // everything else (APPn, DNL, unknown):
+                                                    // skipped by length (JPEG-DEC-0)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (marker == 0xDA) {
+            // scan: the header and the entropy data are handled inside
+            // jpegDecodeScan, which parks st.pos at the next marker
+            if (st.errCode != 0) { break; }
+            int rc = jpegDecodeScan(st);
+            if (rc != 0) { break; }
+        } else {
+            st.pos = st.pos + segLen;
+        }
+    }
+    if (st.errCode == 0 && st.sawFrame == false) {
+        jpegFail(st, 3, "missing SOF");
+    }
+    if (st.errCode == 0 && st.sawScan == false) {
+        jpegFail(st, 2, "missing scan data");
+    }
+    if (st.errCode != 0) {
+        return jpegInvalidImage(st.errCode, st.errText);
+    }
+    jpegAssembleIcc(st);
+    int[] packed = jpegBuildPackedRgba(st);
+    if (st.errCode != 0) {
+        return jpegInvalidImage(st.errCode, st.errText);
+    }
+    JpegImage image = new JpegImage(st.width, st.height, packed, 0, "");
+    image.adoptMeta(st.meta);
+    return image;
+}
+
+public JpegImage jpegDecode(string path) {
+    if (path == "") { return jpegInvalidImage(10, "empty path"); }
+    if (fs.exists(path) == false) { return jpegInvalidImage(10, "file not found"); }
+    byte[] data = new byte[0];
+    try {
+        data = fs.read(path);
+    } catch (string problem) {
+        return jpegInvalidImage(10, "file unreadable");
+    }
+    return jpegDecodeBytes(data);
+}

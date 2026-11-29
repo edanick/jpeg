@@ -1,0 +1,127 @@
+mod export jpeg;
+
+// tables.sr -- constant tables of the JPEG codec plus the quality
+// scaling shared by the encoder and the public quant helpers.
+//
+// ZIGZAG: JPEG_ZIG[i] is the natural (row-major) coefficient index of
+// zig-zag stream position i; JPEG_NAT is the inverse (zig-zag position
+// of natural index). DQT payloads and entropy coding run in zig-zag
+// order, quant tables and the DCT run in natural order, so every table
+// crossing goes through these two arrays. The #1 JPEG bug is a wrong
+// entry here; jpegZigzagOrder exposes the mapping so callers and
+// tests can check all 64 entries.
+//
+// Quant tables are T.81 Annex K table K.1 (luma) and K.2 (chroma) in
+// NATURAL order; the encoder zig-zags them on write and the decoder
+// de-zig-zags DQT payloads on read. The Huffman tables are NOT stored
+// here: the encoder emits optimized per-scan tables (huffman.sr) and
+// the decoder rebuilds whatever a DHT segment carries.
+
+// Zig-zag order: index = zig-zag stream position, value = natural index.
+int[] JPEG_ZIG = [
+    0, 1, 8, 16, 9, 2, 3, 10,
+    17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63
+];
+
+// Inverse: index = natural coefficient index, value = zig-zag position.
+int[] JPEG_NAT = [
+    0, 1, 5, 6, 14, 15, 27, 28,
+    2, 4, 7, 13, 16, 26, 29, 42,
+    3, 8, 12, 17, 25, 30, 41, 43,
+    9, 11, 18, 24, 31, 40, 44, 53,
+    10, 19, 23, 32, 39, 45, 52, 54,
+    20, 22, 33, 38, 46, 51, 55, 60,
+    21, 34, 37, 47, 50, 56, 59, 61,
+    35, 36, 48, 49, 57, 58, 62, 63
+];
+
+// Annex K quantization tables, natural order.
+int[] JPEG_QUANT_LUMA = [
+    16, 11, 10, 16, 24, 40, 51, 61,
+    12, 12, 14, 19, 26, 58, 60, 55,
+    14, 13, 16, 24, 40, 57, 69, 56,
+    14, 17, 22, 29, 51, 87, 80, 62,
+    18, 22, 37, 56, 68, 109, 103, 77,
+    24, 35, 55, 64, 81, 104, 113, 92,
+    49, 64, 78, 87, 103, 121, 120, 101,
+    72, 92, 95, 98, 112, 100, 103, 99
+];
+
+int[] JPEG_QUANT_CHROMA = [
+    17, 18, 24, 47, 99, 99, 99, 99,
+    18, 21, 26, 66, 99, 99, 99, 99,
+    24, 26, 56, 99, 99, 99, 99, 99,
+    47, 66, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99
+];
+
+// The zig-zag order as consumers see it: entry i is the natural index
+// of the i-th zig-zag coefficient.
+public int[] jpegZigzagOrder() {
+    int[] out = new int[64];
+    for (int i = 0; i < 64; i++) {
+        out[i] = JPEG_ZIG[i];
+    }
+    return out;
+}
+
+// Symmetric round(v / 65536) for the BT.601 fixed-point color math.
+// Silver's >> is a logical shift, so negative values need the mirrored
+// path (see dct.sr jpegAsr for the shift this builds on).
+int jpegRound16(int value) {
+    if (value >= 0) {
+        return (value + 32768) >> 16;
+    }
+    return 0 - ((0 - value + 32768) >> 16);
+}
+
+// Clamp a quality parameter into 1..100 (JPEG-ENC-Q4 decision: clamp,
+// documented; 0 -> 1 and >100 -> 100 like libjpeg).
+int jpegClampQuality(int quality) {
+    if (quality < 1) { return 1; }
+    if (quality > 100) { return 100; }
+    return quality;
+}
+
+// Scale one standard quant entry by quality with the libjpeg formula:
+// q < 50: scale = 5000 / q, else scale = 200 - q * 2, then
+// Qscaled = clamp((Qstd * scale + 50) / 100, 1, 255).
+int jpegScaleQuant(int standardValue, int quality) {
+    int q = jpegClampQuality(quality);
+    int scale = 5000 / q;
+    if (q >= 50) {
+        scale = 200 - q * 2;
+    }
+    int scaled = (standardValue * scale + 50) / 100;
+    if (scaled < 1) { scaled = 1; }
+    if (scaled > 255) { scaled = 255; }
+    return scaled;
+}
+
+// Public quality-scaled quant tables (JPEG-ENC-1, JPEG-ENC-Q1/Q3): a
+// higher quality never raises any entry because the scale factor is
+// monotonically non-increasing in q and the clamp preserves that.
+public int[] jpegQuantTableLuma(int quality) {
+    int[] out = new int[64];
+    for (int i = 0; i < 64; i++) {
+        out[i] = jpegScaleQuant(JPEG_QUANT_LUMA[i], quality);
+    }
+    return out;
+}
+
+public int[] jpegQuantTableChroma(int quality) {
+    int[] out = new int[64];
+    for (int i = 0; i < 64; i++) {
+        out[i] = jpegScaleQuant(JPEG_QUANT_CHROMA[i], quality);
+    }
+    return out;
+}

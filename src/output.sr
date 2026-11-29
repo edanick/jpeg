@@ -1,0 +1,103 @@
+mod export jpeg;
+
+// output.sr -- decoded image assembly (JPEG-DEC-18..20).
+//
+// Coefficient paths (progressive / split sequential) finish here: every
+// real block of every component is dequantized (coeff * QTable), run
+// through the ISLOW IDCT, level-shifted (+128) and clamped into the
+// packed sample plane. Padded edge blocks are never transformed -- the
+// plane stays zero there and the crop below never reads them.
+//
+// The RGBA pass walks the SOF dimensions exactly (JPEG-DEC-20 crops the
+// encoder's edge padding), nearest-neighbor upsamples chroma (§14.6
+// decision: nearest), and converts BT.601 full-range YCbCr to RGB with
+// the standard fixed-point constants (JPEG-DEC-7). One- and three-
+// component frames are supported; RGB frames (Adobe transform 0 or
+// R/G/B component ids) pass through untransformed. Output lands in the
+// packed two-pixels-per-slot RGBA form; the byte[] materializes lazily
+// in JpegImage.rgba() (memory-lean path, test plan 11).
+
+int jpegPlaneSample(JpegDecoderState st, int compIndex, int x, int y) {
+    int planeW = st.compPlaneW[compIndex];
+    int slot = planeW * y + x;
+    return (st.compPlane[compIndex][slot >> 3] >> ((slot & 7) << 3)) & 255;
+}
+
+int jpegUpsampleNearest(JpegDecoderState st, int compIndex, int x, int y) {
+    int cx = (x * st.compH[compIndex]) / st.hmax;
+    int cy = (y * st.compV[compIndex]) / st.vmax;
+    if (cx >= st.compRealW[compIndex]) { cx = st.compRealW[compIndex] - 1; }
+    if (cy >= st.compRealH[compIndex]) { cy = st.compRealH[compIndex] - 1; }
+    return jpegPlaneSample(st, compIndex, cx, cy);
+}
+
+void jpegFinishCoeffPlanes(JpegDecoderState st) {
+    int[] scratch = new int[64];
+    for (int c = 0; c < st.compCount; c++) {
+        if (st.compCoeff[c].length == 0) { continue; }
+        int stride = st.compStrideBlocks[c];
+        for (int by = 0; by < st.compRealBlockRows[c]; by++) {
+            for (int bx = 0; bx < st.compRealBlockCols[c]; bx++) {
+                int flat = (by * stride + bx) * 64;
+                for (int i = 0; i < 64; i++) {
+                    scratch[i] = st.compCoeff[c][flat + i];
+                }
+                jpegBlockToPlane(st, c, bx, by, scratch);
+            }
+        }
+    }
+}
+
+int jpegClampByte(int value) {
+    if (value < 0) { return 0; }
+    if (value > 255) { return 255; }
+    return value;
+}
+
+int[] jpegBuildPackedRgba(JpegDecoderState st) {
+    jpegFinishCoeffPlanes(st);
+    int width = st.width;
+    int height = st.height;
+    int slots = jpegCeilDiv(width * height * 4, 8);
+    int[] out = new int[slots];
+    for (int i = 0; i < slots; i++) {
+        out[i] = 0;
+    }
+    bool gray = st.compCount == 1;
+    bool rgb = st.meta.rgbFlag;
+    int at = 0;
+    for (int y = 0; y < height; y++) {
+        for (int x = 0; x < width; x++) {
+            int r;
+            int g;
+            int b;
+            if (gray) {
+                r = jpegPlaneSample(st, 0, x, y);
+                g = r;
+                b = r;
+            } else {
+                if (rgb) {
+                    r = jpegUpsampleNearest(st, 0, x, y);
+                    g = jpegUpsampleNearest(st, 1, x, y);
+                    b = jpegUpsampleNearest(st, 2, x, y);
+                } else {
+                    int yy = jpegPlaneSample(st, 0, x, y);
+                    int cb = jpegUpsampleNearest(st, 1, x, y) - 128;
+                    int cr = jpegUpsampleNearest(st, 2, x, y) - 128;
+                    r = jpegClampByte(yy + jpegRound16(91881 * cr));
+                    g = jpegClampByte(yy + jpegRound16((0 - 22554) * cb + (0 - 46802) * cr));
+                    b = jpegClampByte(yy + jpegRound16(116130 * cb));
+                }
+            }
+            out[at >> 3] = out[at >> 3] | (r << ((at & 7) << 3));
+            at++;
+            out[at >> 3] = out[at >> 3] | (g << ((at & 7) << 3));
+            at++;
+            out[at >> 3] = out[at >> 3] | (b << ((at & 7) << 3));
+            at++;
+            out[at >> 3] = out[at >> 3] | (255 << ((at & 7) << 3));
+            at++;
+        }
+    }
+    return out;
+}

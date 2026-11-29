@@ -1,0 +1,470 @@
+mod export jpeg;
+
+// scan.sr -- entropy scan decoding (JPEG-DEC-12..17).
+//
+// One scan = SOS header + entropy bits. Sequential full scans (Ss=0,
+// Se=63, Ah=Al=0, sequential frame) stream straight into the packed
+// sample planes through dequant+IDCT with no coefficient buffer -- the
+// memory-lean fast path every baseline file takes. Everything else
+// (progressive scans, and the rare split DC/AC sequential files
+// JPEG-DEC-12 requires) accumulates into per-component coefficient
+// storage and defers the IDCT to output time.
+//
+// Restart handling (JPEG-DEC-10): with DRI > 0 the driver expects an
+// RSTn at every interval, byte-aligned after the last partial byte,
+// cycling 0..7. A wrong or missing marker is E_RST. DC predictors and
+// EOB runs reset at each restart. RST bytes inside entropy data when
+// DRI == 0 also fail as E_RST.
+//
+// Progressive details per T.81 Annex G: DC-first stores (predictor)
+// << Al, DC-refine ORs bit Al, AC-first writes run/size values << Al
+// with EOB runs of 2^r + r extra bits spanning blocks, and AC-refine
+// walks correction bits for previously nonzero coefficients while
+// placing newly nonzero ones (sign bit after the RS code, then the
+// corrections passed during the skip walk).
+
+int jpegScanRestart(JpegDecoderState st, JpegBitReader reader, int expected) {
+    reader.alignToByte();
+    if (reader.markerFound() != 0) {
+        int marker = reader.markerFound();
+        if (marker >= 0xD0 && marker <= 0xD7) {
+            if (marker != 0xD0 + expected) {
+                return jpegFail(st, 7, "restart marker out of sequence");
+            }
+        } else {
+            return jpegFail(st, 7, "missing restart marker");
+        }
+        reader.consumeRestart();
+        return 0;
+    }
+    // Marker not seen yet: it must sit at the reader position.
+    byte[] d = st.data;
+    int at = reader.position();
+    while (at + 1 < st.dataLen && d[at] == 0xFF && d[at + 1] == 0xFF) {
+        at++;
+    }
+    if (at + 1 >= st.dataLen || d[at] != 0xFF || d[at + 1] != 0xD0 + expected) {
+        return jpegFail(st, 7, "missing restart marker");
+    }
+    reader.discardBuffered();
+    reader.parkAt(at);
+    reader.consumeRestart();
+    return 0;
+}
+
+void jpegResetScanPredictors(JpegDecoderState st) {
+    for (int i = 0; i < st.compCount; i++) {
+        st.compDcPred[i] = 0;
+    }
+}
+
+// One sequential block into `coef` (natural order, zeroed by caller).
+// Returns 0 or 6. DC prediction lives in st.compDcPred[c].
+int jpegDecodeBlockSeq(JpegBitReader reader, JpegDecoderState st, int dcSlot, int acSlot, int compIndex, int[] coef) {
+    int t = jpegHuffDecodeFlat(reader, st.huffMincode, st.huffMaxcode, st.huffValptr, st.huffVals, st.huffTotal, dcSlot);
+    if (t < 0 || t > 15) { return 6; }
+    int diff = 0;
+    if (t > 0) {
+        diff = reader.receiveExtend(t);
+    }
+    int pred = st.compDcPred[compIndex] + diff;
+    st.compDcPred[compIndex] = pred;
+    coef[0] = pred;
+    int k = 1;
+    while (k < 64) {
+        int rs = jpegHuffDecodeFlat(reader, st.huffMincode, st.huffMaxcode, st.huffValptr, st.huffVals, st.huffTotal, acSlot);
+        if (rs < 0) { return 6; }
+        int r4 = rs >> 4;
+        int s = rs & 15;
+        if (s == 0) {
+            if (r4 == 15) {
+                k += 16;
+            } else {
+                break;
+            }
+        } else {
+            k += r4;
+            if (k > 63) { return 6; }
+            coef[JPEG_ZIG[k]] = reader.receiveExtend(s);
+            k++;
+        }
+    }
+    return 0;
+}
+
+// AC coefficients, first scan of a spectral band (coefficient store).
+// The store is reached chained (st.compCoeff[c]) because Silver copies
+// nested arrays when they are extracted out of an array.
+//
+// EOB RUN SEMANTICS (T.81 G.1.2.3): the EOBn symbol counts the blocks
+// of the run INCLUDING the block that reads the symbol (EOB0 = 1 block,
+// EOB1 = 2..3, EOB2 = 4..7). So after the symbol, run-1 further blocks
+// are skipped -- the counter kept here is exactly those remaining
+// skips, which is what the encoder's pending counter mirrors.
+int jpegDecodeAcFirst(JpegBitReader reader, JpegDecoderState st, int acSlot, int compIndex, int flat, int ss, int se, int al, int[] eobRun) {
+    int k = ss;
+    if (eobRun[0] > 0) {
+        eobRun[0]--;
+        return 0;
+    }
+    while (k <= se) {
+        int rs = jpegHuffDecodeFlat(reader, st.huffMincode, st.huffMaxcode, st.huffValptr, st.huffVals, st.huffTotal, acSlot);
+        if (rs < 0) { return 6; }
+        int r4 = rs >> 4;
+        int s = rs & 15;
+        if (s == 0) {
+            if (r4 == 15) {
+                k += 16;
+            } else {
+                int run = 1;
+                if (r4 > 0) {
+                    run = (1 << r4) + reader.receive(r4);
+                }
+                eobRun[0] = run - 1;
+                break;
+            }
+        } else {
+            k += r4;
+            if (k > 63) { return 6; }
+            st.compCoeff[compIndex][flat + JPEG_ZIG[k]] = reader.receiveExtend(s) << al;
+            k++;
+        }
+    }
+    return 0;
+}
+
+// AC coefficients, refinement scan (correction bits). Mirrors the
+// reference walk exactly: RS code, sign bit for a newly nonzero
+// coefficient, correction bit per previously nonzero coefficient
+// passed during the skip walk, then tail corrections under an EOB run.
+int jpegDecodeAcRefine(JpegBitReader reader, JpegDecoderState st, int acSlot, int compIndex, int flat, int ss, int se, int al, int[] eobRun) {
+    int p1 = 1 << al;
+    int m1 = 0 - p1;
+    int k = ss;
+    bool skipped = eobRun[0] > 0;
+    bool endedWithEob = false;
+    if (skipped == false) {
+        while (k <= se) {
+            int rs = jpegHuffDecodeFlat(reader, st.huffMincode, st.huffMaxcode, st.huffValptr, st.huffVals, st.huffTotal, acSlot);
+            if (rs < 0) { return 6; }
+            int r4 = rs >> 4;
+            int s = rs & 15;
+            int newValue = 0;
+            if (s != 0) {
+                // size must be 1 in refinement; tolerate violations
+                int sign = reader.readBit();
+                if (sign != 0) {
+                    newValue = m1;
+                } else {
+                    newValue = p1;
+                }
+            } else {
+                if (r4 != 15) {
+                    int run = 1 << r4;
+                    if (r4 > 0) {
+                        run += reader.receive(r4);
+                    }
+                    eobRun[0] = run - 1;
+                    endedWithEob = true;
+                    break;
+                }
+                r4 = 16;
+            }
+            while (k <= se) {
+                int nat = flat + JPEG_ZIG[k];
+                int v = st.compCoeff[compIndex][nat];
+                if (v != 0) {
+                    int bit = reader.readBit();
+                    if (bit != 0) {
+                        if (v >= 0) {
+                            st.compCoeff[compIndex][nat] = v + p1;
+                        } else {
+                            st.compCoeff[compIndex][nat] = v + m1;
+                        }
+                    }
+                } else {
+                    if (r4 == 0) {
+                        break;
+                    }
+                    r4--;
+                }
+                k++;
+            }
+            if (newValue != 0) {
+                if (k <= se) {
+                    st.compCoeff[compIndex][flat + JPEG_ZIG[k]] = newValue;
+                }
+                k++;
+            }
+        }
+    }
+    if (skipped || endedWithEob) {
+        // tail corrections: this block's previously nonzero coefficients
+        while (k <= se) {
+            int nat = flat + JPEG_ZIG[k];
+            int v = st.compCoeff[compIndex][nat];
+            if (v != 0) {
+                int bit = reader.readBit();
+                if (bit != 0) {
+                    if (v >= 0) {
+                        st.compCoeff[compIndex][nat] = v + p1;
+                    } else {
+                        st.compCoeff[compIndex][nat] = v + m1;
+                    }
+                }
+            }
+            k++;
+        }
+        if (skipped) {
+            eobRun[0]--;
+        }
+    }
+    return 0;
+}
+
+// Ensure coefficient storage exists for a comp taking the coeff path.
+void jpegEnsureCoeff(JpegDecoderState st, int compIndex) {
+    if (st.compCoeff[compIndex].length > 0) { return; }
+    int blocks = st.compStrideBlocks[compIndex] * (st.compPlaneH[compIndex] / 8);
+    int[] store = new int[blocks * 64];
+    for (int i = 0; i < blocks * 64; i++) {
+        store[i] = 0;
+    }
+    st.compCoeff[compIndex] = store;
+}
+
+// Dequantize + IDCT one coefficient block into the packed plane.
+void jpegBlockToPlane(JpegDecoderState st, int compIndex, int blockCol, int blockRow, int[] scratch) {
+    int tqBase = st.compTq[compIndex] * 64;
+    for (int i = 0; i < 64; i++) {
+        scratch[i] = scratch[i] * st.qtab[tqBase + i];
+    }
+    jpegIdct(scratch);
+    int x0 = blockCol * 8;
+    int y0 = blockRow * 8;
+    int planeW = st.compPlaneW[compIndex];
+    for (int y = 0; y < 8; y++) {
+        int rowBase = planeW * (y0 + y) + x0;
+        int blockRowAt = y * 8;
+        for (int x = 0; x < 8; x++) {
+            int sample = jpegClampSample(scratch[blockRowAt + x]);
+            int slot = rowBase + x;
+            st.compPlane[compIndex][slot >> 3] = st.compPlane[compIndex][slot >> 3] | (sample << ((slot & 7) << 3));
+        }
+    }
+}
+
+// The scan driver. st.pos is at the SOS length field on entry; on
+// success it is parked on the 0xFF of the marker that ended the scan.
+int jpegDecodeScan(JpegDecoderState st) {
+    byte[] d = st.data;
+    if (st.sawFrame == false) { return jpegFail(st, 3, "SOS before SOF"); }
+    if (st.pos + 2 > st.dataLen) { return jpegFail(st, 2, "truncated SOS"); }
+    int segLen = jpegReadU16(d, st.pos);
+    if (segLen < 6) { return jpegFail(st, 2, "bad SOS length"); }
+    if (st.pos + segLen > st.dataLen) { return jpegFail(st, 2, "truncated SOS"); }
+    int at = st.pos + 2;
+    int ns = d[at];
+    at++;
+    if (ns < 1 || ns > 4) { return jpegFail(st, 3, "bad scan component count"); }
+    if (6 + ns * 2 > segLen) { return jpegFail(st, 2, "bad SOS length"); }
+    st.scanCount++;
+    if (st.scanCount > 1000) { return jpegFail(st, 3, "too many scans"); }
+    if (st.progFlag == false && st.scanCount > 4) {
+        // sequential frames: one full scan or a DC/AC split per component
+        return jpegFail(st, 3, "too many scans");
+    }
+    int[] scanComp = new int[ns];
+    int[] scanTd = new int[ns];
+    int[] scanTa = new int[ns];
+    for (int i = 0; i < ns; i++) {
+        int cs = d[at];
+        int tdTa = d[at + 1];
+        at += 2;
+        int found = -1;
+        for (int c = 0; c < st.compCount; c++) {
+            if (st.compId[c] == cs) {
+                found = c;
+                break;
+            }
+        }
+        if (found < 0) { return jpegFail(st, 3, "scan component not in frame"); }
+        scanComp[i] = found;
+        scanTd[i] = tdTa >> 4;
+        scanTa[i] = tdTa & 15;
+        if (scanTd[i] > 3 || scanTa[i] > 3) { return jpegFail(st, 6, "bad table selector"); }
+    }
+    int ss = d[at];
+    int se = d[at + 1];
+    int ahAl = d[at + 2];
+    int ah = ahAl >> 4;
+    int al = ahAl & 15;
+    if (ss > 63 || se > 63 || ss > se) { return jpegFail(st, 3, "bad spectral range"); }
+    if (st.progFlag == false && (ah != 0 || al != 0)) {
+        return jpegFail(st, 3, "successive approximation in sequential frame");
+    }
+    st.sawScan = true;
+
+    // Tables this scan needs must exist (JPEG-DEC-8/9). A DC-only scan
+    // (Ss=0, Se=0) needs the DC table; a scan that codes AC needs the
+    // AC table; a full sequential scan needs both.
+    bool needDc = ss == 0;
+    bool needAc = se > 0;
+    for (int i = 0; i < ns; i++) {
+        if (needDc && st.huffPresent[scanTd[i]] == false) { return jpegFail(st, 6, "missing DC Huffman table"); }
+        if (needAc && st.huffPresent[4 + scanTa[i]] == false) { return jpegFail(st, 6, "missing AC Huffman table"); }
+        if (st.qtabSeen[st.compTq[scanComp[i]]] == false) { return jpegFail(st, 5, "missing quant table"); }
+    }
+
+    // Successive approximation chain (T.81 G.1): a refinement scan
+    // (Ah > 0) continues the previous scan over the same band, so its
+    // Ah must equal that scan's Al; the scan then lowers Al by one.
+    // The last Al per component and band is tracked so a broken chain
+    // fails cleanly instead of decoding garbage.
+    if (st.progFlag) {
+        for (int i = 0; i < ns; i++) {
+            int c = scanComp[i];
+            for (int band = ss; band <= se; band++) {
+                int slot = c * 64 + band;
+                int previous = st.lastAl[slot];
+                if (ah > 0) {
+                    if (previous != ah) {
+                        return jpegFail(st, 3, "bad successive approximation chain");
+                    }
+                    if (al != ah - 1) {
+                        return jpegFail(st, 3, "bad successive approximation step");
+                    }
+                }
+                st.lastAl[slot] = al;
+            }
+        }
+    }
+
+    bool streamFull = st.progFlag == false && ss == 0 && se == 63 && ah == 0 && al == 0;
+    bool interleaved = ns > 1;
+    if (interleaved && ss > 0) { return jpegFail(st, 3, "interleaved AC scan"); }
+
+    // MCU geometry: interleaved scans cover full h x v block MCUs over
+    // the frame grid; single-component scans use that component's own
+    // real block grid (progressive AC and non-interleaved sequential).
+    int mcusPerRow;
+    int mcuRows;
+    if (interleaved) {
+        mcusPerRow = st.mcusX;
+        mcuRows = st.mcusY;
+    } else {
+        mcusPerRow = st.compRealBlockCols[scanComp[0]];
+        mcuRows = st.compRealBlockRows[scanComp[0]];
+    }
+    int totalMcus = mcusPerRow * mcuRows;
+
+    JpegBitReader reader = new JpegBitReader(d, st.pos + segLen);
+    int[] coef = new int[64];
+    int[] eobRun = [0];
+    int restartsLeft = st.restartInterval;
+    int nextRestart = 0;
+    int rc = 0;
+
+    for (int mcu = 0; mcu < totalMcus && rc == 0; mcu++) {
+        if (st.restartInterval > 0 && restartsLeft == 0) {
+            rc = jpegScanRestart(st, reader, nextRestart);
+            if (rc != 0) { break; }
+            nextRestart = (nextRestart + 1) & 7;
+            restartsLeft = st.restartInterval;
+            jpegResetScanPredictors(st);
+            eobRun[0] = 0;
+        }
+        if (interleaved) {
+            int my = mcu / mcusPerRow;
+            int mx = mcu % mcusPerRow;
+            for (int i = 0; i < ns && rc == 0; i++) {
+                int c = scanComp[i];
+                for (int by = 0; by < st.compV[c] && rc == 0; by++) {
+                    for (int bx = 0; bx < st.compH[c] && rc == 0; bx++) {
+                        int blockCol = mx * st.compH[c] + bx;
+                        int blockRow = my * st.compV[c] + by;
+                        rc = jpegDecodeOneBlock(st, reader, c, scanTd[i], scanTa[i], blockCol, blockRow, ss, se, ah, al, streamFull, coef, eobRun);
+                    }
+                }
+            }
+        } else {
+            int c = scanComp[0];
+            int blockRow = mcu / mcusPerRow;
+            int blockCol = mcu % mcusPerRow;
+            rc = jpegDecodeOneBlock(st, reader, c, scanTd[0], scanTa[0], blockCol, blockRow, ss, se, ah, al, streamFull, coef, eobRun);
+        }
+        if (rc == 0 && st.restartInterval > 0) {
+            restartsLeft--;
+        }
+    }
+    if (rc != 0) { return rc; }
+
+    int endMarker = reader.finishScan();
+    if (endMarker == 0) {
+        // No marker after entropy: the stream must end here.
+        return jpegFail(st, 9, "missing EOI");
+    }
+    if (endMarker >= 0xD0 && endMarker <= 0xD7 && st.restartInterval == 0) {
+        return jpegFail(st, 7, "restart marker without DRI");
+    }
+    st.pos = reader.position();
+    return 0;
+}
+
+// Entropy failure with the right code: a restart marker that shows up
+// inside entropy data without DRI is a restart error (JPEG-DEC-10),
+// everything else is a Huffman error.
+int jpegEntropyFail(JpegDecoderState st, JpegBitReader reader, int rc) {
+    int marker = reader.markerFound();
+    if (marker >= 0xD0 && marker <= 0xD7) {
+        return jpegFail(st, 7, "restart marker without DRI");
+    }
+    return jpegFail(st, rc, "entropy decode failed");
+}
+
+// Decode the block at (blockCol, blockRow) of component `c` according
+// to the scan kind. `coef` is 64-int scratch for the streaming path.
+int jpegDecodeOneBlock(JpegDecoderState st, JpegBitReader reader, int c, int td, int ta, int blockCol, int blockRow, int ss, int se, int ah, int al, bool streamFull, int[] coef, int[] eobRun) {
+    if (streamFull) {
+        // sequential fast path: straight into the packed plane
+        for (int i = 0; i < 64; i++) {
+            coef[i] = 0;
+        }
+        int rc = jpegDecodeBlockSeq(reader, st, td, 4 + ta, c, coef);
+        if (rc != 0) {
+            return jpegEntropyFail(st, reader, rc);
+        }
+        jpegBlockToPlane(st, c, blockCol, blockRow, coef);
+        return 0;
+    }
+    jpegEnsureCoeff(st, c);
+    int flat = (blockRow * st.compStrideBlocks[c] + blockCol) * 64;
+    if (ss == 0 && se == 0) {
+        // DC scan
+        if (ah == 0) {
+            int t = jpegHuffDecodeFlat(reader, st.huffMincode, st.huffMaxcode, st.huffValptr, st.huffVals, st.huffTotal, td);
+            if (t < 0 || t > 15) { return jpegEntropyFail(st, reader, 6); }
+            int diff = 0;
+            if (t > 0) {
+                diff = reader.receiveExtend(t);
+            }
+            int pred = st.compDcPred[c] + diff;
+            st.compDcPred[c] = pred;
+            st.compCoeff[c][flat] = pred << al;
+        } else {
+            int bit = reader.readBit();
+            if (bit != 0) {
+                st.compCoeff[c][flat] = st.compCoeff[c][flat] | (1 << al);
+            }
+        }
+        return 0;
+    }
+    if (ah == 0) {
+        int rc = jpegDecodeAcFirst(reader, st, 4 + ta, c, flat, ss, se, al, eobRun);
+        if (rc != 0) { return jpegEntropyFail(st, reader, rc); }
+    } else {
+        int rc = jpegDecodeAcRefine(reader, st, 4 + ta, c, flat, ss, se, al, eobRun);
+        if (rc != 0) { return jpegEntropyFail(st, reader, rc); }
+    }
+    return 0;
+}

@@ -1,0 +1,46 @@
+import * from jpeg;
+
+// crosscheck.sr -- compare our decode of our own progressive file with
+// an independent decoder's decode of the same file (GDI+ dump).
+void main() {
+    JpegImage img = jpegDecode("build/external_progressive.jpg");
+    if (img.valid() == false) {
+        printline("crosscheck: decode failed " + img.errorMessage());
+        exit(1);
+    }
+    byte[] mine = img.rgba();
+    byte[] gdi = new byte[0];
+    try {
+        gdi = fs.read("build/gdi_progressive.rgba");
+    } catch (string problem) {
+        gdi = new byte[0];
+    }
+    if (gdi.length == 0) {
+        printline("crosscheck: reference dump absent");
+        exit(0);
+    }
+    long sum = 0;
+    int count = 0;
+    int worst = 0;
+    for (int i = 0; i < mine.length && i < gdi.length; i += 4) {
+        int dr = mine[i] - gdi[i];
+        int dg = mine[i + 1] - gdi[i + 1];
+        int db = mine[i + 2] - gdi[i + 2];
+        sum = sum + dr * dr + dg * dg + db * db;
+        count = count + 3;
+        int d = dr;
+        if (dg < 0) { dg = 0 - dg; }
+        if (db < 0) { db = 0 - db; }
+        if (dg > d) { d = dg; }
+        if (db > d) { d = db; }
+        if (d > worst) { worst = d; }
+    }
+    int mse = int(sum / count);
+    printline("crosscheck: mse vs independent decoder=" + mse + " worst channel diff=" + worst);
+    if (mse > 20) {
+        printline("crosscheck: FAIL");
+        exit(1);
+    }
+    printline("crosscheck: ALL GREEN");
+    exit(0);
+}

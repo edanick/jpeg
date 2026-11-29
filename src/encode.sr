@@ -1,0 +1,939 @@
+mod export jpeg;
+
+// encode.sr -- encoder back half and the public entry points
+// (JPEG-ENC-0..15, JPEG-ENC-Q1..Q4).
+//
+// Container order per JPEG-ENC-5/13: SOI, APP0 JFIF 1.02 (no thumbnail,
+// JPEG-ENC-0), optional APP1 EXIF orientation, optional APP2 ICC
+// chunks, optional COM, DQT (quality-scaled Annex K, JPEG-ENC-1),
+// SOF0/SOF2, optional DRI, DHT, scan(s), EOI last. Entropy bytes are
+// FF-stuffed and padded with 1-bits (JPEG-ENC-14); no DAC or lossless
+// SOF is ever written (JPEG-ENC-15).
+//
+// Baseline: one interleaved sequential scan streaming per-block
+// FDCT+quantize+Huffman (no coefficient workspace). Progressive: the
+// scan script DC-first then AC spectral/successive-approximation
+// scans, encoded from the preprocessed coefficient store.
+//
+// HUFFMAN TABLES (JPEG-ENC-2, JPEG-ENC-7): the encoder emits OPTIMIZED
+// tables, one set per scan, built from the scan's own symbol
+// frequencies (huffman.sr). The standard Annex K tables are
+// statistical and cannot code every legal image -- a quality-100
+// checkerboard needs the (run 4, size 10) symbol, which the standard
+// AC table does not contain -- so the optimized option is the one
+// that works for every input. Each scan therefore runs twice: once to
+// count symbols, once to write the bits.
+//
+// Successive-approximation note (T.81 G.1): first-scan AC magnitudes
+// are the SYMMETRIC truncation |c| >> Al with the sign carried -- the
+// decoder reconstructs +-((|c| >> Al) << Al), so refinement scans
+// classify a coefficient as previously-nonzero iff |c| >> (Al+1) > 0
+// and as newly-nonzero iff bit Al is its top set bit. Coefficients
+// whose top bit sits below the last scan's Al are never coded (the
+// same one-unit precision loss every default progressive script has).
+//
+// EOB RUNS: T.81 codes an end-of-band run of N blocks with the symbol
+// (R<<4)|0 (EOB0 = one block, EOB1 = 0x10 for two or three, ...).
+// This encoder ends every band with a plain EOB0 per block instead,
+// which every decoder understands.
+//
+// Quality: 1..100, out-of-range clamped (JPEG-ENC-Q4 decision,
+// §14.2); the libjpeg scale formula lives in tables.sr (Q1..Q3).
+
+class JpegOptions {
+    public prop int quality;
+    public prop int subsampling;
+    public prop bool progressive;
+    public prop int restartInterval;
+    public prop string comment;
+    public prop byte[] iccProfile;
+    public prop int orientation;
+    public prop int densityX;
+    public prop int densityY;
+    public prop int densityUnits;
+
+    construct() {
+        this.quality = 90;
+        this.subsampling = 2;
+        this.progressive = false;
+        this.restartInterval = 0;
+        this.comment = "";
+        this.iccProfile = new byte[0];
+        this.orientation = 0;
+        this.densityX = 1;
+        this.densityY = 1;
+        this.densityUnits = 0;
+    }
+}
+
+// Encoder Huffman working set: four table slots (0 DC luma, 1 AC luma,
+// 2 DC chroma, 3 AC chroma) with their frequencies, lengths and codes.
+class JpegEncTables {
+    public bool dry;
+    public int[] freq;
+    public int[] lengths;
+    public int[] code;
+    public int[] size;
+
+    construct() {
+        this.dry = false;
+        this.freq = new int[4 * 256];
+        this.lengths = new int[4 * 256];
+        this.code = new int[4 * 256];
+        this.size = new int[4 * 256];
+    }
+
+    public void clearFreq() {
+        for (int i = 0; i < 4 * 256; i++) {
+            this.freq[i] = 0;
+        }
+    }
+
+    // Turn the counted frequencies of one slot into codes and lengths.
+    public void buildSlot(int slot) {
+        int[] freqs = new int[256];
+        for (int i = 0; i < 256; i++) {
+            freqs[i] = this.freq[slot * 256 + i];
+        }
+        int[] lens = jpegHuffLengths(freqs);
+        int[] codeOf = new int[256];
+        int[] sizeOf = new int[256];
+        jpegHuffCodes(lens, codeOf, sizeOf);
+        for (int i = 0; i < 256; i++) {
+            this.lengths[slot * 256 + i] = lens[i];
+            this.code[slot * 256 + i] = codeOf[i];
+            this.size[slot * 256 + i] = sizeOf[i];
+        }
+    }
+}
+
+// Growable byte sink for the container (transient, encoder-only).
+class JpegSink {
+    private int[] buf;
+    private int at;
+
+    construct() {
+        this.buf = new int[1024];
+        this.at = 0;
+    }
+
+    private void ensure(int extra) {
+        if (this.at + extra <= this.buf.length) { return; }
+        int grow = this.buf.length * 2;
+        if (grow < this.at + extra) {
+            grow = this.at + extra;
+        }
+        int[] bigger = new int[grow];
+        for (int i = 0; i < this.at; i++) {
+            bigger[i] = this.buf[i];
+        }
+        this.buf = bigger;
+    }
+
+    public void u8(int value) {
+        this.ensure(1);
+        this.buf[this.at] = value & 255;
+        this.at++;
+    }
+
+    public void u16(int value) {
+        this.u8(value >> 8);
+        this.u8(value & 255);
+    }
+
+    public void marker(int code) {
+        this.u8(255);
+        this.u8(code);
+    }
+
+    public void ints(int[] from, int start, int count) {
+        this.ensure(count);
+        for (int i = 0; i < count; i++) {
+            this.buf[this.at] = from[start + i] & 255;
+            this.at++;
+        }
+    }
+
+    public void raw(byte[] from, int start, int count) {
+        this.ensure(count);
+        for (int i = 0; i < count; i++) {
+            this.buf[this.at] = from[start + i] & 255;
+            this.at++;
+        }
+    }
+
+    public void text(string value) {
+        this.ensure(value.length);
+        for (int i = 0; i < value.length; i++) {
+            int code = value.charAt(i).charCodeAt();
+            if (code < 0 || code > 255) { code = 63; }
+            this.u8(code);
+        }
+    }
+
+    public int length() { return this.at; }
+
+    public byte[] bytes() {
+        byte[] out = new byte[this.at];
+        for (int i = 0; i < this.at; i++) {
+            out[i] = this.buf[i];
+        }
+        return out;
+    }
+}
+
+void jpegWriteApp0(JpegSink s, JpegOptions o) {
+    int units = o.densityUnits;
+    if (units < 0 || units > 2) { units = 0; }
+    int dx = o.densityX;
+    int dy = o.densityY;
+    if (dx < 1) { dx = 1; }
+    if (dy < 1) { dy = 1; }
+    if (dx > 65535) { dx = 65535; }
+    if (dy > 65535) { dy = 65535; }
+    if (units == 0) {
+        dx = 1;
+        dy = 1;
+    }
+    s.marker(0xE0);
+    s.u16(16);
+    s.u8(0x4A); // J
+    s.u8(0x46); // F
+    s.u8(0x49); // I
+    s.u8(0x46); // F
+    s.u8(0);
+    s.u8(1); // version 1.02
+    s.u8(2);
+    s.u8(units);
+    s.u16(dx);
+    s.u16(dy);
+    s.u8(0); // no thumbnail (JPEG-ENC-0)
+    s.u8(0);
+}
+
+void jpegWriteExifOrientation(JpegSink s, int orientation) {
+    s.marker(0xE1);
+    s.u16(2 + 6 + 8 + 2 + 12 + 4);
+    s.u8(0x45); s.u8(0x78); s.u8(0x69); s.u8(0x66); s.u8(0); s.u8(0); // Exif\0\0
+    s.u8(0x49); s.u8(0x49); // II
+    s.u8(0x2A); s.u8(0x00); // 42
+    s.u8(0x08); s.u8(0); s.u8(0); s.u8(0); // IFD0 at 8
+    s.u8(0x01); s.u8(0); // 1 entry
+    s.u8(0x12); s.u8(0x01); // tag 0x0112 orientation
+    s.u8(0x03); s.u8(0); // SHORT
+    s.u8(0x01); s.u8(0); s.u8(0); s.u8(0); // count 1
+    s.u8(orientation & 255); s.u8(0); s.u8(0); s.u8(0); // value
+    s.u8(0); s.u8(0); s.u8(0); s.u8(0); // next IFD
+}
+
+void jpegWriteIcc(JpegSink s, byte[] icc) {
+    int chunkMax = 65519;
+    int chunks = jpegCeilDiv(icc.length, chunkMax);
+    for (int c = 0; c < chunks; c++) {
+        int start = c * chunkMax;
+        int len = icc.length - start;
+        if (len > chunkMax) { len = chunkMax; }
+        s.marker(0xE2);
+        s.u16(2 + 12 + 2 + len);
+        s.u8(0x49); s.u8(0x43); s.u8(0x43); s.u8(0x5F); // ICC_
+        s.u8(0x50); s.u8(0x52); s.u8(0x4F); s.u8(0x46); // PROF
+        s.u8(0x49); s.u8(0x4C); s.u8(0x45); s.u8(0);    // ILE\0
+        s.u8(c + 1);
+        s.u8(chunks);
+        s.raw(icc, start, len);
+    }
+}
+
+void jpegWriteComment(JpegSink s, string comment) {
+    int len = comment.length;
+    if (len > 65533) { len = 65533; }
+    s.marker(0xFE);
+    s.u16(2 + len);
+    s.text(comment);
+}
+
+void jpegWriteDqt(JpegSink s, int[] quantNatural, int tq) {
+    s.marker(0xDB);
+    s.u16(2 + 65);
+    s.u8(tq);
+    for (int i = 0; i < 64; i++) {
+        s.u8(quantNatural[JPEG_ZIG[i]]);
+    }
+}
+
+// DHT from code lengths: counts per length plus the symbols in
+// canonical order (by length, then by symbol value) -- exactly the
+// order a decoder rebuilds the codes from.
+void jpegWriteDhtOpt(JpegSink s, int tc, int th, int[] lengths) {
+    int[] counts = new int[17];
+    int total = 0;
+    for (int sym = 0; sym < 256; sym++) {
+        if (lengths[sym] > 0) {
+            counts[lengths[sym]]++;
+            total++;
+        }
+    }
+    if (total == 0) { return; }
+    s.marker(0xC4);
+    s.u16(2 + 1 + 16 + total);
+    s.u8((tc << 4) | th);
+    for (int len = 1; len <= 16; len++) {
+        s.u8(counts[len]);
+    }
+    for (int len = 1; len <= 16; len++) {
+        for (int sym = 0; sym < 256; sym++) {
+            if (lengths[sym] == len) {
+                s.u8(sym);
+            }
+        }
+    }
+}
+
+void jpegWriteSof(JpegSink s, JpegEncState st, bool progressive) {
+    if (progressive) {
+        s.marker(0xC2);
+    } else {
+        s.marker(0xC0);
+    }
+    s.u16(8 + 3 * st.compCount);
+    s.u8(8);
+    s.u16(st.height);
+    s.u16(st.width);
+    s.u8(st.compCount);
+    for (int i = 0; i < st.compCount; i++) {
+        s.u8(st.compId[i]);
+        s.u8((st.compH[i] << 4) | st.compV[i]);
+        s.u8(st.compTq[i]);
+    }
+}
+
+void jpegWriteSosHeader(JpegSink s, int[] compIds, int[] compTables, int ns, int ss, int se, int ah, int al) {
+    s.marker(0xDA);
+    s.u16(6 + ns * 2);
+    s.u8(ns);
+    for (int i = 0; i < ns; i++) {
+        s.u8(compIds[i]);
+        s.u8(compTables[i]);
+    }
+    s.u8(ss);
+    s.u8(se);
+    s.u8((ah << 4) | al);
+}
+
+// Emit the finished entropy bits plus a restart marker into the sink.
+void jpegEmitRestart(JpegSink s, JpegBitWriter w, int restartNumber) {
+    w.finish();
+    int[] entropy = w.bytes();
+    s.ints(entropy, 0, entropy.length);
+    s.marker(0xD0 + (restartNumber & 7));
+}
+
+void jpegEmitFinal(JpegSink s, JpegBitWriter w) {
+    w.finish();
+    int[] entropy = w.bytes();
+    s.ints(entropy, 0, entropy.length);
+}
+
+// Baseline sequential block: DC diff + AC runs (JPEG-ENC-5).
+// dcPred is per component: the DC predictor of one component must never
+// leak into another (they are independent streams per T.81 F.1.2).
+void jpegEncodeBlockHuff(JpegBitWriter w, JpegEncTables tabs, int dcSlot, int acSlot, int[] coef, int[] dcPred, int compIndex) {
+    int diff = coef[0] - dcPred[compIndex];
+    dcPred[compIndex] = coef[0];
+    int s = jpegCategory(diff);
+    if (tabs.dry) {
+        tabs.freq[dcSlot * 256 + s]++;
+    } else {
+        w.putCode(tabs.code[dcSlot * 256 + s], tabs.size[dcSlot * 256 + s]);
+        if (s > 0) {
+            w.putBits(jpegAmplitudeBits(diff, s), s);
+        }
+    }
+    int r = 0;
+    for (int k = 1; k < 64; k++) {
+        int v = coef[JPEG_ZIG[k]];
+        if (v == 0) {
+            r++;
+        } else {
+            while (r > 15) {
+                if (tabs.dry) {
+                    tabs.freq[acSlot * 256 + 0xF0]++;
+                } else {
+                    w.putCode(tabs.code[acSlot * 256 + 0xF0], tabs.size[acSlot * 256 + 0xF0]);
+                }
+                r -= 16;
+            }
+            s = jpegCategory(v);
+            int rs = (r << 4) | s;
+            if (tabs.dry) {
+                tabs.freq[acSlot * 256 + rs]++;
+            } else {
+                w.putCode(tabs.code[acSlot * 256 + rs], tabs.size[acSlot * 256 + rs]);
+                w.putBits(jpegAmplitudeBits(v, s), s);
+            }
+            r = 0;
+        }
+    }
+    if (r > 0) {
+        if (tabs.dry) {
+            tabs.freq[acSlot * 256 + 0x00]++;
+        } else {
+            w.putCode(tabs.code[acSlot * 256 + 0x00], tabs.size[acSlot * 256 + 0x00]);
+        }
+    }
+}
+
+// Baseline scan body. `tabs.dry` counts symbols instead of writing
+// bits; the container parts are only emitted on the writing pass.
+void jpegBaselineScanBody(JpegSink s, JpegEncState st, int restartInterval, int[] qLuma, int[] qChroma, JpegEncTables tabs) {
+    int ns = st.compCount;
+    int[] compIds = new int[ns];
+    int[] compTables = new int[ns];
+    for (int i = 0; i < ns; i++) {
+        compIds[i] = st.compId[i];
+        if (i == 0) {
+            compTables[i] = 0x00;
+        } else {
+            compTables[i] = 0x11;
+        }
+    }
+    if (tabs.dry == false) {
+        jpegWriteSosHeader(s, compIds, compTables, ns, 0, 63, 0, 0);
+    }
+    JpegBitWriter w = new JpegBitWriter();
+    int[] samples = new int[64];
+    int[] coef = new int[64];
+    float64[] rows = new float64[64];
+    float64[] cols = new float64[64];
+    int[] dcPred = new int[4];
+    int restartsLeft = restartInterval;
+    int nextRestart = 0;
+    int totalMcus = st.mcusX * st.mcusY;
+    for (int mcu = 0; mcu < totalMcus; mcu++) {
+        if (restartInterval > 0 && restartsLeft == 0) {
+            if (tabs.dry == false) {
+                jpegEmitRestart(s, w, nextRestart);
+            }
+            w = new JpegBitWriter();
+            nextRestart++;
+            restartsLeft = restartInterval;
+            for (int i = 0; i < 4; i++) {
+                dcPred[i] = 0;
+            }
+        }
+        int my = mcu / st.mcusX;
+        int mx = mcu % st.mcusX;
+        for (int i = 0; i < st.compCount; i++) {
+            int dcSlot = 0;
+            int acSlot = 1;
+            int[] quant = qLuma;
+            if (i != 0) {
+                dcSlot = 2;
+                acSlot = 3;
+                quant = qChroma;
+            }
+            for (int by = 0; by < st.compV[i]; by++) {
+                for (int bx = 0; bx < st.compH[i]; bx++) {
+                    jpegLoadEncBlock(st, i, mx * st.compH[i] + bx, my * st.compV[i] + by, samples);
+                    jpegFdctQuant(samples, quant, coef, rows, cols);
+                    jpegEncodeBlockHuff(w, tabs, dcSlot, acSlot, coef, dcPred, i);
+                }
+            }
+        }
+        if (restartInterval > 0) {
+            restartsLeft--;
+        }
+    }
+    if (tabs.dry == false) {
+        jpegEmitFinal(s, w);
+    }
+}
+
+void jpegWriteBaselineScan(JpegSink s, JpegEncState st, int restartInterval, int[] qLuma, int[] qChroma) {
+    JpegEncTables tabs = new JpegEncTables();
+    // pass 1: count the symbols of the scan
+    tabs.dry = true;
+    jpegBaselineScanBody(s, st, restartInterval, qLuma, qChroma, tabs);
+    // build and publish the tables this scan needs
+    if (st.grayFlag) {
+        tabs.buildSlot(0);
+        tabs.buildSlot(1);
+    } else {
+        tabs.buildSlot(0);
+        tabs.buildSlot(1);
+        tabs.buildSlot(2);
+        tabs.buildSlot(3);
+    }
+    if (st.grayFlag == false) {
+        jpegWriteDhtOpt(s, 0, 0, jpegSlotLengths(tabs, 0));
+        jpegWriteDhtOpt(s, 1, 0, jpegSlotLengths(tabs, 1));
+        jpegWriteDhtOpt(s, 0, 1, jpegSlotLengths(tabs, 2));
+        jpegWriteDhtOpt(s, 1, 1, jpegSlotLengths(tabs, 3));
+    } else {
+        jpegWriteDhtOpt(s, 0, 0, jpegSlotLengths(tabs, 0));
+        jpegWriteDhtOpt(s, 1, 0, jpegSlotLengths(tabs, 1));
+    }
+    // pass 2: write the bits
+    tabs.dry = false;
+    jpegBaselineScanBody(s, st, restartInterval, qLuma, qChroma, tabs);
+}
+
+// Lengths of one table slot as a 256-entry array (for the DHT writer).
+int[] jpegSlotLengths(JpegEncTables tabs, int slot) {
+    int[] out = new int[256];
+    for (int i = 0; i < 256; i++) {
+        out[i] = tabs.lengths[slot * 256 + i];
+    }
+    return out;
+}
+
+// Progressive DC first scan (interleaved, successive approximation Al).
+void jpegDcFirstScanBody(JpegSink s, JpegEncState st, int restartInterval, int al, JpegEncTables tabs) {
+    int ns = st.compCount;
+    int[] compIds = new int[ns];
+    int[] compTables = new int[ns];
+    for (int i = 0; i < ns; i++) {
+        compIds[i] = st.compId[i];
+        if (i == 0) {
+            compTables[i] = 0x00;
+        } else {
+            compTables[i] = 0x11;
+        }
+    }
+    if (tabs.dry == false) {
+        jpegWriteSosHeader(s, compIds, compTables, ns, 0, 0, 0, al);
+    }
+    JpegBitWriter w = new JpegBitWriter();
+    int[] dcPred = new int[4];
+    int restartsLeft = restartInterval;
+    int nextRestart = 0;
+    int totalMcus = st.mcusX * st.mcusY;
+    for (int mcu = 0; mcu < totalMcus; mcu++) {
+        if (restartInterval > 0 && restartsLeft == 0) {
+            if (tabs.dry == false) {
+                jpegEmitRestart(s, w, nextRestart);
+            }
+            w = new JpegBitWriter();
+            nextRestart++;
+            restartsLeft = restartInterval;
+            for (int i = 0; i < 4; i++) {
+                dcPred[i] = 0;
+            }
+        }
+        int my = mcu / st.mcusX;
+        int mx = mcu % st.mcusX;
+        for (int i = 0; i < st.compCount; i++) {
+            int dcSlot = 0;
+            if (i != 0) {
+                dcSlot = 2;
+            }
+            for (int by = 0; by < st.compV[i]; by++) {
+                for (int bx = 0; bx < st.compH[i]; bx++) {
+                    int flat = ((my * st.compV[i] + by) * st.compStrideBlocks[i] + (mx * st.compH[i] + bx)) * 64;
+                    int temp = jpegAsr(st.compCoeff[i][flat], al);
+                    int diff = temp - dcPred[i];
+                    dcPred[i] = temp;
+                    int sz = jpegCategory(diff);
+                    if (tabs.dry) {
+                        tabs.freq[dcSlot * 256 + sz]++;
+                    } else {
+                        w.putCode(tabs.code[dcSlot * 256 + sz], tabs.size[dcSlot * 256 + sz]);
+                        if (sz > 0) {
+                            w.putBits(jpegAmplitudeBits(diff, sz), sz);
+                        }
+                    }
+                }
+            }
+        }
+        if (restartInterval > 0) {
+            restartsLeft--;
+        }
+    }
+    if (tabs.dry == false) {
+        jpegEmitFinal(s, w);
+    }
+}
+
+void jpegWriteDcFirstScan(JpegSink s, JpegEncState st, int restartInterval, int al) {
+    JpegEncTables tabs = new JpegEncTables();
+    tabs.dry = true;
+    jpegDcFirstScanBody(s, st, restartInterval, al, tabs);
+    if (st.grayFlag) {
+        tabs.buildSlot(0);
+        jpegWriteDhtOpt(s, 0, 0, jpegSlotLengths(tabs, 0));
+    } else {
+        tabs.buildSlot(0);
+        tabs.buildSlot(2);
+        jpegWriteDhtOpt(s, 0, 0, jpegSlotLengths(tabs, 0));
+        jpegWriteDhtOpt(s, 0, 1, jpegSlotLengths(tabs, 2));
+    }
+    tabs.dry = false;
+    jpegDcFirstScanBody(s, st, restartInterval, al, tabs);
+}
+
+// Progressive AC first scan for one component.
+//
+// EOB RUNS vs THE STANDARD TABLES. T.81 codes an end-of-band run of N
+// blocks with the symbol (R<<4)|0 (EOB0 = 0x00 for one block, EOB1 =
+// 0x10 for two or three, ...). This encoder ends every band with a
+// plain EOB0 per block instead, which every decoder understands.
+void jpegAcFirstScanBody(JpegSink s, JpegEncState st, int compIndex, int ss, int se, int al, int restartInterval, JpegEncTables tabs) {
+    int acSlot = 1;
+    int tableByte = 0x00;
+    if (compIndex != 0) {
+        acSlot = 3;
+        tableByte = 0x11;
+    }
+    int[] compIds = [st.compId[compIndex]];
+    int[] compTables = [tableByte];
+    if (tabs.dry == false) {
+        jpegWriteSosHeader(s, compIds, compTables, 1, ss, se, 0, al);
+    }
+    JpegBitWriter w = new JpegBitWriter();
+    int restartsLeft = restartInterval;
+    int nextRestart = 0;
+    int totalBlocks = st.compRealBlockCols[compIndex] * st.compRealBlockRows[compIndex];
+    int stride = st.compStrideBlocks[compIndex];
+    for (int b = 0; b < totalBlocks; b++) {
+        if (restartInterval > 0 && restartsLeft == 0) {
+            if (tabs.dry == false) {
+                jpegEmitRestart(s, w, nextRestart);
+            }
+            w = new JpegBitWriter();
+            nextRestart++;
+            restartsLeft = restartInterval;
+        }
+        int flat = ((b / st.compRealBlockCols[compIndex]) * stride + (b % st.compRealBlockCols[compIndex])) * 64;
+        int r = 0;
+        for (int k = ss; k <= se; k++) {
+            int c = st.compCoeff[compIndex][flat + JPEG_ZIG[k]];
+            int mag;
+            if (c < 0) {
+                mag = 0 - c;
+            } else {
+                mag = c;
+            }
+            int coded = mag >> al;
+            if (coded == 0) {
+                r++;
+            } else {
+                while (r > 15) {
+                    if (tabs.dry) {
+                        tabs.freq[acSlot * 256 + 0xF0]++;
+                    } else {
+                        w.putCode(tabs.code[acSlot * 256 + 0xF0], tabs.size[acSlot * 256 + 0xF0]);
+                    }
+                    r -= 16;
+                }
+                int v;
+                if (c < 0) {
+                    v = 0 - coded;
+                } else {
+                    v = coded;
+                }
+                int sz = jpegCategory(v);
+                int rs = (r << 4) | sz;
+                if (tabs.dry) {
+                    tabs.freq[acSlot * 256 + rs]++;
+                } else {
+                    w.putCode(tabs.code[acSlot * 256 + rs], tabs.size[acSlot * 256 + rs]);
+                    w.putBits(jpegAmplitudeBits(v, sz), sz);
+                }
+                r = 0;
+            }
+        }
+        if (r > 0) {
+            if (tabs.dry) {
+                tabs.freq[acSlot * 256 + 0x00]++;
+            } else {
+                w.putCode(tabs.code[acSlot * 256 + 0x00], tabs.size[acSlot * 256 + 0x00]);
+            }
+        }
+        if (restartInterval > 0) {
+            restartsLeft--;
+        }
+    }
+    if (tabs.dry == false) {
+        jpegEmitFinal(s, w);
+    }
+}
+
+void jpegWriteAcFirstScan(JpegSink s, JpegEncState st, int compIndex, int ss, int se, int al, int restartInterval) {
+    JpegEncTables tabs = new JpegEncTables();
+    tabs.dry = true;
+    jpegAcFirstScanBody(s, st, compIndex, ss, se, al, restartInterval, tabs);
+    int acSlot = 1;
+    int th = 0;
+    if (compIndex != 0) {
+        acSlot = 3;
+        th = 1;
+    }
+    tabs.buildSlot(acSlot);
+    jpegWriteDhtOpt(s, 1, th, jpegSlotLengths(tabs, acSlot));
+    tabs.dry = false;
+    jpegAcFirstScanBody(s, st, compIndex, ss, se, al, restartInterval, tabs);
+}
+
+// Progressive AC refinement scan for one component: correction bits,
+// newly nonzero coefficients, and a per-block end-of-band symbol.
+// `ah` is the bit position being refined: T.81 requires it to equal the
+// Al of the previous scan over the same band (the refinement continues
+// that scan's successive approximation), and al = ah - 1.
+void jpegAcRefineScanBody(JpegSink s, JpegEncState st, int compIndex, int ss, int se, int ah, int al, int restartInterval, JpegEncTables tabs) {
+    int acSlot = 1;
+    int tableByte = 0x00;
+    if (compIndex != 0) {
+        acSlot = 3;
+        tableByte = 0x11;
+    }
+    int[] compIds = [st.compId[compIndex]];
+    int[] compTables = [tableByte];
+    if (tabs.dry == false) {
+        jpegWriteSosHeader(s, compIds, compTables, 1, ss, se, ah, al);
+    }
+    JpegBitWriter w = new JpegBitWriter();
+    int restartsLeft = restartInterval;
+    int nextRestart = 0;
+    int totalBlocks = st.compRealBlockCols[compIndex] * st.compRealBlockRows[compIndex];
+    int stride = st.compStrideBlocks[compIndex];
+    for (int b = 0; b < totalBlocks; b++) {
+        if (restartInterval > 0 && restartsLeft == 0) {
+            if (tabs.dry == false) {
+                jpegEmitRestart(s, w, nextRestart);
+            }
+            w = new JpegBitWriter();
+            nextRestart++;
+            restartsLeft = restartInterval;
+        }
+        int flat = ((b / st.compRealBlockCols[compIndex]) * stride + (b % st.compRealBlockCols[compIndex])) * 64;
+        // classify: does this block gain a newly nonzero coefficient?
+        bool hasNew = false;
+        for (int k = ss; k <= se; k++) {
+            int c = st.compCoeff[compIndex][flat + JPEG_ZIG[k]];
+            int mag;
+            if (c < 0) {
+                mag = 0 - c;
+            } else {
+                mag = c;
+            }
+            if ((mag >> (al + 1)) == 0 && (mag & (1 << al)) != 0) {
+                hasNew = true;
+                break;
+            }
+        }
+        if (hasNew == false) {
+            // no newly nonzero coefficient: end of band plus this
+            // block's correction bits for previously nonzero coefficients
+            // (correction bits are not symbols: only the end-of-band
+            // symbol feeds the frequency count)
+            if (tabs.dry) {
+                tabs.freq[acSlot * 256 + 0x00]++;
+            } else {
+                w.putCode(tabs.code[acSlot * 256 + 0x00], tabs.size[acSlot * 256 + 0x00]);
+                for (int k = ss; k <= se; k++) {
+                    int c = st.compCoeff[compIndex][flat + JPEG_ZIG[k]];
+                    int mag;
+                    if (c < 0) {
+                        mag = 0 - c;
+                    } else {
+                        mag = c;
+                    }
+                    if ((mag >> (al + 1)) > 0) {
+                        w.putBits((mag >> al) & 1, 1);
+                    }
+                }
+            }
+            if (restartInterval > 0) {
+                restartsLeft--;
+            }
+            continue;
+        }
+        // encode the block: local correction queue with zero offsets
+        int[] qBit = new int[64];
+        int[] qZero = new int[64];
+        int qCount = 0;
+        int r = 0;
+        for (int k = ss; k <= se; k++) {
+            int c = st.compCoeff[compIndex][flat + JPEG_ZIG[k]];
+            int mag;
+            if (c < 0) {
+                mag = 0 - c;
+            } else {
+                mag = c;
+            }
+            if ((mag >> (al + 1)) == 0 && (mag & (1 << al)) == 0) {
+                // stays zero in this scan's domain
+                r++;
+                continue;
+            }
+            if ((mag >> (al + 1)) > 0) {
+                // previously nonzero: correction bit at this zero offset
+                qBit[qCount] = (mag >> al) & 1;
+                qZero[qCount] = r;
+                qCount++;
+                continue;
+            }
+            // newly nonzero: flush ZRLs then RS(1) + sign + corrections
+            while (r > 15) {
+                if (tabs.dry) {
+                    tabs.freq[acSlot * 256 + 0xF0]++;
+                } else {
+                    w.putCode(tabs.code[acSlot * 256 + 0xF0], tabs.size[acSlot * 256 + 0xF0]);
+                }
+                int keep = 0;
+                for (int i = 0; i < qCount; i++) {
+                    if (qZero[i] <= 16) {
+                        if (tabs.dry == false) {
+                            w.putBits(qBit[i], 1);
+                        }
+                    } else {
+                        qBit[keep] = qBit[i];
+                        qZero[keep] = qZero[i] - 16;
+                        keep++;
+                    }
+                }
+                qCount = keep;
+                r -= 16;
+            }
+            int rs = (r << 4) | 1;
+            if (tabs.dry) {
+                tabs.freq[acSlot * 256 + rs]++;
+            } else {
+                w.putCode(tabs.code[acSlot * 256 + rs], tabs.size[acSlot * 256 + rs]);
+                if (c < 0) {
+                    w.putBits(1, 1);
+                } else {
+                    w.putBits(0, 1);
+                }
+                for (int i = 0; i < qCount; i++) {
+                    w.putBits(qBit[i], 1);
+                }
+            }
+            qCount = 0;
+            r = 0;
+        }
+        if (r > 0 || qCount > 0) {
+            // end of band for this block; the trailing corrections ride
+            // with the end-of-band symbol
+            if (tabs.dry) {
+                tabs.freq[acSlot * 256 + 0x00]++;
+            } else {
+                w.putCode(tabs.code[acSlot * 256 + 0x00], tabs.size[acSlot * 256 + 0x00]);
+                for (int i = 0; i < qCount; i++) {
+                    w.putBits(qBit[i], 1);
+                }
+            }
+        }
+        if (restartInterval > 0) {
+            restartsLeft--;
+        }
+    }
+    if (tabs.dry == false) {
+        jpegEmitFinal(s, w);
+    }
+}
+
+void jpegWriteAcRefineScan(JpegSink s, JpegEncState st, int compIndex, int ss, int se, int ah, int al, int restartInterval) {
+    JpegEncTables tabs = new JpegEncTables();
+    tabs.dry = true;
+    jpegAcRefineScanBody(s, st, compIndex, ss, se, ah, al, restartInterval, tabs);
+    int acSlot = 1;
+    int th = 0;
+    if (compIndex != 0) {
+        acSlot = 3;
+        th = 1;
+    }
+    tabs.buildSlot(acSlot);
+    jpegWriteDhtOpt(s, 1, th, jpegSlotLengths(tabs, acSlot));
+    tabs.dry = false;
+    jpegAcRefineScanBody(s, st, compIndex, ss, se, ah, al, restartInterval, tabs);
+}
+
+public byte[] jpegEncodeAdvanced(int width, int height, byte[] rgba, JpegOptions options) {
+    byte[] empty = new byte[0];
+    if (width < 1 || height < 1) { return empty; }
+    if (width > 65535 || height > 65535) { return empty; }
+    if (width * height > 268435456) { return empty; }
+    if (rgba.length != width * height * 4) { return empty; }
+    JpegOptions o = options;
+    if (o == null) {
+        o = new JpegOptions();
+    }
+    if (o.subsampling < 0 || o.subsampling > 2) { return empty; }
+    int restartInterval = o.restartInterval;
+    if (restartInterval < 0) { restartInterval = 0; }
+    if (restartInterval > 65535) { restartInterval = 65535; }
+
+    JpegEncState st = jpegPreprocess(width, height, rgba, o.subsampling);
+    int[] qLuma = jpegQuantTableLuma(o.quality);
+    int[] qChroma = jpegQuantTableChroma(o.quality);
+
+    JpegSink s = new JpegSink();
+    s.marker(0xD8); // SOI
+    jpegWriteApp0(s, o);
+    if (o.orientation >= 1 && o.orientation <= 8) {
+        jpegWriteExifOrientation(s, o.orientation);
+    }
+    if (o.iccProfile.length > 0) {
+        jpegWriteIcc(s, o.iccProfile);
+    }
+    if (o.comment != "") {
+        jpegWriteComment(s, o.comment);
+    }
+    jpegWriteDqt(s, qLuma, 0);
+    if (st.grayFlag == false) {
+        jpegWriteDqt(s, qChroma, 1);
+    }
+    jpegWriteSof(s, st, o.progressive);
+    if (restartInterval > 0) {
+        s.marker(0xDD);
+        s.u16(4);
+        s.u16(restartInterval);
+    }
+
+    if (o.progressive) {
+        jpegQuantizeAll(st, qLuma, qChroma);
+        jpegWriteDcFirstScan(s, st, restartInterval, 0);
+        if (st.grayFlag) {
+            jpegWriteAcFirstScan(s, st, 0, 1, 63, 2, restartInterval);
+            jpegWriteAcRefineScan(s, st, 0, 1, 63, 2, 1, restartInterval);
+        } else {
+            // the refinement scan continues the previous scan's
+            // successive approximation: ah = 2 (the previous al), al = 1
+            jpegWriteAcFirstScan(s, st, 0, 1, 5, 2, restartInterval);
+            jpegWriteAcFirstScan(s, st, 2, 1, 63, 1, restartInterval);
+            jpegWriteAcFirstScan(s, st, 1, 1, 63, 1, restartInterval);
+            jpegWriteAcFirstScan(s, st, 0, 6, 63, 2, restartInterval);
+            jpegWriteAcRefineScan(s, st, 0, 1, 63, 2, 1, restartInterval);
+        }
+    } else {
+        jpegWriteBaselineScan(s, st, restartInterval, qLuma, qChroma);
+    }
+
+    s.marker(0xD9); // EOI (JPEG-ENC-13: always last)
+    return s.bytes();
+}
+
+public byte[] jpegEncode(int width, int height, byte[] rgba, int quality) {
+    JpegOptions o = new JpegOptions();
+    o.quality = quality;
+    return jpegEncodeAdvanced(width, height, rgba, o);
+}
+
+public bool jpegWrite(string path, int width, int height, byte[] rgba, int quality) {
+    JpegOptions o = new JpegOptions();
+    o.quality = quality;
+    return jpegWriteAdvanced(path, width, height, rgba, o);
+}
+
+public bool jpegWriteAdvanced(string path, int width, int height, byte[] rgba, JpegOptions options) {
+    if (path == "") { return false; }
+    byte[] data = jpegEncodeAdvanced(width, height, rgba, options);
+    if (data.length == 0) { return false; }
+    try {
+        fs.write(path, data);
+    } catch (string problem) {
+        return false;
+    }
+    return true;
+}

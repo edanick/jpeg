@@ -1,0 +1,254 @@
+mod export jpeg;
+
+// preproc.sr -- encoder front half (JPEG-ENC-5..6, JPEG-ENC-9..10).
+//
+// RGBA8 goes to per-component packed sample planes: BT.601 full-range
+// RGB->YCbCr in fixed point (the exact inverse of the decoder's
+// conversion), luma direct, chroma box-averaged per the requested
+// sampling (0=4:4:4 copy, 1=4:2:2 average 2x1, 2=4:2:0 average 2x2,
+// with edge duplication for odd edges), then edge-replicated out to
+// whole MCU multiples so the DCT never reads holes (JPEG-ENC-6). All
+// pixels R=G=B collapses the frame to one component (JPEG-ENC-10).
+//
+// jpegQuantizeAll then runs the float FDCT + quality-scaled quantizer
+// over every storage block of every component into coefficient arrays
+// (the progressive encoder's workspace; baseline streams per block and
+// skips this).
+//
+// The encoder state mirrors the decoder's flat layout: primitive
+// parallel arrays, because Silver copies object references and nested
+// arrays when they are pulled out of an array (see decode.sr).
+
+class JpegEncState {
+    public int width;
+    public int height;
+    public int compCount;
+    public int hmax;
+    public int vmax;
+    public int mcusX;
+    public int mcusY;
+    public bool grayFlag;
+    public int[] compId;
+    public int[] compH;
+    public int[] compV;
+    public int[] compTq;
+    public int[] compPlaneW;
+    public int[] compPlaneH;
+    public int[] compRealW;
+    public int[] compRealH;
+    public int[] compStrideBlocks;
+    public int[] compRealBlockCols;
+    public int[] compRealBlockRows;
+    public int[][] compPlane;
+    public int[][] compCoeff;
+
+    construct() {
+        this.width = 0;
+        this.height = 0;
+        this.compCount = 0;
+        this.hmax = 1;
+        this.vmax = 1;
+        this.mcusX = 0;
+        this.mcusY = 0;
+        this.grayFlag = false;
+        this.compId = new int[4];
+        this.compH = new int[4];
+        this.compV = new int[4];
+        this.compTq = new int[4];
+        this.compPlaneW = new int[4];
+        this.compPlaneH = new int[4];
+        this.compRealW = new int[4];
+        this.compRealH = new int[4];
+        this.compStrideBlocks = new int[4];
+        this.compRealBlockCols = new int[4];
+        this.compRealBlockRows = new int[4];
+        this.compPlane = [new int[0], new int[0], new int[0], new int[0]];
+        this.compCoeff = [new int[0], new int[0], new int[0], new int[0]];
+    }
+}
+
+// Fill one component plane from RGBA: color-convert, box-average when
+// subsampled, then replicate edges out to the padded plane size.
+void jpegFillCompPlane(JpegEncState st, int compIndex, byte[] rgba, bool luma) {
+    int width = st.width;
+    int height = st.height;
+    int stepX = st.hmax / st.compH[compIndex];
+    int stepY = st.vmax / st.compV[compIndex];
+    int planeW = st.compPlaneW[compIndex];
+    int realW = st.compRealW[compIndex];
+    int realH = st.compRealH[compIndex];
+    int planeH = st.compPlaneH[compIndex];
+    for (int cy = 0; cy < realH; cy++) {
+        for (int cx = 0; cx < realW; cx++) {
+            int sum = 0;
+            int count = 0;
+            int x0 = cx * stepX;
+            int y0 = cy * stepY;
+            for (int dy = 0; dy < stepY; dy++) {
+                int sy = y0 + dy;
+                if (sy >= height) { sy = height - 1; }
+                for (int dx = 0; dx < stepX; dx++) {
+                    int sx = x0 + dx;
+                    if (sx >= width) { sx = width - 1; }
+                    int at = (sy * width + sx) * 4;
+                    int r = rgba[at];
+                    int g = rgba[at + 1];
+                    int b = rgba[at + 2];
+                    if (luma) {
+                        sum += jpegRound16(19595 * r + 38470 * g + 7471 * b);
+                    } else {
+                        // Cb for component 1, Cr for component 2
+                        if (st.compId[compIndex] == 3) {
+                            sum += 128 + jpegRound16(32768 * r + (0 - 27439) * g + (0 - 5329) * b);
+                        } else {
+                            sum += 128 + jpegRound16((0 - 11059) * r + (0 - 21709) * g + 32768 * b);
+                        }
+                    }
+                    count++;
+                }
+            }
+            int sample = (sum + count / 2) / count;
+            int slot = planeW * cy + cx;
+            st.compPlane[compIndex][slot >> 3] = st.compPlane[compIndex][slot >> 3] | (sample << ((slot & 7) << 3));
+        }
+    }
+    // Edge replication to the padded plane (JPEG-ENC-6).
+    for (int ry = 0; ry < realH; ry++) {
+        for (int px = realW; px < planeW; px++) {
+            int from = planeW * ry + realW - 1;
+            int to = planeW * ry + px;
+            int v = (st.compPlane[compIndex][from >> 3] >> ((from & 7) << 3)) & 255;
+            st.compPlane[compIndex][to >> 3] = st.compPlane[compIndex][to >> 3] | (v << ((to & 7) << 3));
+        }
+    }
+    for (int py = realH; py < planeH; py++) {
+        for (int px = 0; px < planeW; px++) {
+            int from = planeW * (realH - 1) + px;
+            int to = planeW * py + px;
+            int v = (st.compPlane[compIndex][from >> 3] >> ((from & 7) << 3)) & 255;
+            st.compPlane[compIndex][to >> 3] = st.compPlane[compIndex][to >> 3] | (v << ((to & 7) << 3));
+        }
+    }
+}
+
+// subsampling: 0 = 4:4:4, 1 = 4:2:2, 2 = 4:2:0 (JPEG-ENC-9, §14.3).
+JpegEncState jpegPreprocess(int width, int height, byte[] rgba, int subsampling) {
+    JpegEncState st = new JpegEncState();
+    st.width = width;
+    st.height = height;
+    bool gray = true;
+    for (int i = 0; i < width * height * 4; i += 4) {
+        if (rgba[i] != rgba[i + 1] || rgba[i] != rgba[i + 2]) {
+            gray = false;
+            break;
+        }
+    }
+    st.grayFlag = gray;
+    int hy = 1;
+    int vy = 1;
+    int hc = 1;
+    int vc = 1;
+    if (gray == false) {
+        if (subsampling == 2) {
+            hy = 2;
+            vy = 2;
+        } else {
+            if (subsampling == 1) {
+                hy = 2;
+                vy = 2;
+                vc = 2;
+            }
+        }
+    }
+    if (gray) {
+        st.compCount = 1;
+        st.compId[0] = 1;
+        st.compH[0] = 1;
+        st.compV[0] = 1;
+        st.compTq[0] = 0;
+        st.hmax = 1;
+        st.vmax = 1;
+    } else {
+        st.compCount = 3;
+        for (int i = 0; i < 3; i++) {
+            st.compId[i] = i + 1;
+            if (i == 0) {
+                st.compH[i] = hy;
+                st.compV[i] = vy;
+                st.compTq[i] = 0;
+            } else {
+                st.compH[i] = hc;
+                st.compV[i] = vc;
+                st.compTq[i] = 1;
+            }
+            if (st.compH[i] > st.hmax) { st.hmax = st.compH[i]; }
+            if (st.compV[i] > st.vmax) { st.vmax = st.compV[i]; }
+        }
+    }
+    st.mcusX = jpegCeilDiv(width, st.hmax * 8);
+    st.mcusY = jpegCeilDiv(height, st.vmax * 8);
+    for (int i = 0; i < st.compCount; i++) {
+        int strideBlocks = st.mcusX * st.compH[i];
+        int strideRows = st.mcusY * st.compV[i];
+        st.compStrideBlocks[i] = strideBlocks;
+        st.compPlaneW[i] = strideBlocks * 8;
+        st.compPlaneH[i] = strideRows * 8;
+        st.compRealW[i] = jpegCeilDiv(width * st.compH[i], st.hmax);
+        st.compRealH[i] = jpegCeilDiv(height * st.compV[i], st.vmax);
+        st.compRealBlockCols[i] = jpegCeilDiv(st.compRealW[i], 8);
+        st.compRealBlockRows[i] = jpegCeilDiv(st.compRealH[i], 8);
+        int planeSlots = jpegCeilDiv(st.compPlaneW[i] * st.compPlaneH[i], 8);
+        int[] plane = new int[planeSlots];
+        for (int k = 0; k < planeSlots; k++) {
+            plane[k] = 0;
+        }
+        st.compPlane[i] = plane;
+        st.compCoeff[i] = new int[0];
+        jpegFillCompPlane(st, i, rgba, i == 0);
+    }
+    return st;
+}
+
+// Load one 8x8 block of centered samples (-128..127) in natural order.
+void jpegLoadEncBlock(JpegEncState st, int compIndex, int blockCol, int blockRow, int[] samples) {
+    int x0 = blockCol * 8;
+    int y0 = blockRow * 8;
+    int planeW = st.compPlaneW[compIndex];
+    for (int y = 0; y < 8; y++) {
+        int rowBase = planeW * (y0 + y) + x0;
+        int blockAt = y * 8;
+        for (int x = 0; x < 8; x++) {
+            int slot = rowBase + x;
+            samples[blockAt + x] = ((st.compPlane[compIndex][slot >> 3] >> ((slot & 7) << 3)) & 255) - 128;
+        }
+    }
+}
+
+// Forward DCT + quantize every storage block (progressive workspace).
+void jpegQuantizeAll(JpegEncState st, int[] qtabLuma, int[] qtabChroma) {
+    int[] samples = new int[64];
+    int[] coeffs = new int[64];
+    float64[] rows = new float64[64];
+    float64[] cols = new float64[64];
+    for (int c = 0; c < st.compCount; c++) {
+        int blockCols = st.compStrideBlocks[c];
+        int blockRows = st.compPlaneH[c] / 8;
+        int total = blockCols * blockRows;
+        int[] store = new int[total * 64];
+        int[] quant;
+        if (st.compTq[c] == 0) {
+            quant = qtabLuma;
+        } else {
+            quant = qtabChroma;
+        }
+        for (int b = 0; b < total; b++) {
+            jpegLoadEncBlock(st, c, b % blockCols, b / blockCols, samples);
+            jpegFdctQuant(samples, quant, coeffs, rows, cols);
+            int flat = b * 64;
+            for (int i = 0; i < 64; i++) {
+                store[flat + i] = coeffs[i];
+            }
+        }
+        st.compCoeff[c] = store;
+    }
+}

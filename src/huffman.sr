@@ -1,0 +1,287 @@
+mod export jpeg;
+
+// huffman.sr -- canonical Huffman tables, flat-array form.
+//
+// DECODE (JPEG-DEC-9): a DHT segment carries 16 code counts plus the
+// symbol list. Canonical assignment (T.81 Annex C) gives every length
+// a [mincode, maxcode] code range and a valptr offset into the symbol
+// list. Decoding walks bit by bit, accumulating the code MSB-first
+// (JPEG-DEC-17); the first length whose maxcode still covers the
+// accumulated code resolves the symbol. Validation: total symbols
+// <= 256 and no length may overflow its code space -- both fail clean
+// with E_HUFFMAN (6) at build time, never mid-scan.
+//
+// Tables live in FLAT parallel arrays indexed by table slot
+// (8 slots: 0..3 = DC 0..3, 4..7 = AC 0..3), mincode/maxcode/valptr
+// offset by slot*17 and vals by slot*256. Silver's array-element
+// extraction copies object and nested-array references, so the codec
+// keeps every cross-function structure in primitive parallel arrays
+// and accesses them chained (st.huffVals[slot * 256 + at]) -- this is
+// both runtimes' agreed semantics and the memory-lean layout.
+//
+// ENCODE: the same canonical assignment turned into per-symbol
+// (code, size) pairs, plus a category helper for DC diffs and AC
+// magnitudes.
+
+// Build one decode table into the flat arrays. Returns false on an
+// over-subscribed or empty table.
+bool jpegHuffBuildFlat(int[] mincode, int[] maxcode, int[] valptr, int[] vals, int[] totals, bool[] present, int slot, int[] counts, int[] symbols, int symbolCount) {
+    int base17 = slot * 17;
+    int base256 = slot * 256;
+    int total = 0;
+    for (int len = 1; len <= 16; len++) {
+        total = total + counts[len];
+    }
+    if (total < 1 || total > 256 || total > symbolCount) {
+        return false;
+    }
+    totals[slot] = total;
+    int code = 0;
+    int k = 0;
+    for (int len = 1; len <= 16; len++) {
+        int count = counts[len];
+        mincode[base17 + len] = code;
+        valptr[base17 + len] = k;
+        if (count == 0) {
+            maxcode[base17 + len] = -1;
+        } else {
+            maxcode[base17 + len] = code + count - 1;
+            if (maxcode[base17 + len] >= (1 << len)) {
+                return false;
+            }
+            for (int i = 0; i < count; i++) {
+                vals[base256 + k] = symbols[k];
+                k++;
+            }
+        }
+        code = (code + count) << 1;
+    }
+    present[slot] = true;
+    return true;
+}
+
+// Decode one symbol; -1 on invalid code or starved input.
+int jpegHuffDecodeFlat(JpegBitReader reader, int[] mincode, int[] maxcode, int[] valptr, int[] vals, int[] totals, int slot) {
+    reader.fill(16);
+    int base17 = slot * 17;
+    int base256 = slot * 256;
+    int code = 0;
+    for (int len = 1; len <= 16; len++) {
+        code = (code << 1) | reader.readBit();
+        if (code <= maxcode[base17 + len]) {
+            int at = valptr[base17 + len] + code - mincode[base17 + len];
+            if (at < 0 || at >= totals[slot]) {
+                return -1;
+            }
+            return vals[base256 + at];
+        }
+    }
+    return -1;
+}
+
+// ---- optimal (frequency driven) Huffman tables -------------------------
+//
+// The standard Annex K tables are statistical: they do not contain
+// every (run, size) pair, so they cannot code every legal image (a
+// quality-100 checkerboard needs run 4 / size 10, for instance).
+// Real encoders therefore emit optimized tables per scan, which is
+// the other half of the JPEG-ENC-2/JPEG-ENC-7 choice. These helpers
+// build them:
+//
+//   jpegHuffLengths   optimal code lengths from symbol frequencies,
+//                     limited to the 16 bits a JPEG Huffman code allows
+//                     (classic Huffman merge, then a Kraft-sum
+//                     preserving rebalance when a code is too long)
+//   jpegHuffCodes     canonical codes from those lengths, in the same
+//                     symbol order a decoder rebuilds them, so the
+//                     encoder and decoder always agree.
+
+int[] jpegHuffLengths(int[] freqs) {
+    int[] lengths = new int[256];
+    for (int i = 0; i < 256; i++) {
+        lengths[i] = 0;
+    }
+    // nodes for the classic two-queue merge
+    int[] nodeWeight = new int[512];
+    int[] nodeLeft = new int[512];
+    int[] nodeRight = new int[512];
+    int[] nodeSymbol = new int[512];
+    int nodeCount = 0;
+    int liveCount = 0;
+    int[] liveNodes = new int[512];
+    for (int s = 0; s < 256; s++) {
+        if (freqs[s] > 0) {
+            nodeWeight[nodeCount] = freqs[s];
+            nodeLeft[nodeCount] = -1;
+            nodeRight[nodeCount] = -1;
+            nodeSymbol[nodeCount] = s;
+            liveNodes[liveCount] = nodeCount;
+            liveCount++;
+            nodeCount++;
+        }
+    }
+    if (liveCount == 0) {
+        return lengths;
+    }
+    if (liveCount == 1) {
+        lengths[nodeSymbol[liveNodes[0]]] = 1;
+        return lengths;
+    }
+    // merge the two lightest live nodes until one is left
+    bool[] used = new bool[512];
+    while (liveCount > 1) {
+        int first = -1;
+        int second = -1;
+        for (int i = 0; i < nodeCount; i++) {
+            if (used[i]) { continue; }
+            if (first < 0) {
+                first = i;
+            } else {
+                second = i;
+                break;
+            }
+        }
+        if (second < 0) { break; }
+        used[first] = true;
+        used[second] = true;
+        nodeWeight[nodeCount] = nodeWeight[first] + nodeWeight[second];
+        nodeLeft[nodeCount] = first;
+        nodeRight[nodeCount] = second;
+        nodeSymbol[nodeCount] = -1;
+        nodeCount++;
+    }
+    // depth of every leaf
+    int[] stackNode = new int[512];
+    int[] stackDepth = new int[512];
+    int top = 0;
+    stackNode[top] = nodeCount - 1;
+    stackDepth[top] = 0;
+    top++;
+    while (top > 0) {
+        top--;
+        int node = stackNode[top];
+        int depth = stackDepth[top];
+        if (nodeSymbol[node] >= 0) {
+            lengths[nodeSymbol[node]] = depth + 1;
+            continue;
+        }
+        stackNode[top] = nodeLeft[node];
+        stackDepth[top] = depth + 1;
+        top++;
+        stackNode[top] = nodeRight[node];
+        stackDepth[top] = depth + 1;
+        top++;
+    }
+
+    // length limiting: keep the Kraft sum at 1 while pulling every
+    // code down to 16 bits
+    int[] counts = new int[18];
+    for (int i = 0; i < 256; i++) {
+        if (lengths[i] > 0) {
+            counts[lengths[i]]++;
+        }
+    }
+    int maxLen = 0;
+    for (int len = 1; len <= 17; len++) {
+        if (counts[len] > 0) {
+            maxLen = len;
+        }
+    }
+    while (maxLen > 16) {
+        // shorten one longest code
+        counts[maxLen]--;
+        counts[maxLen - 1]++;
+        // and lengthen the shortest code to keep the Kraft sum
+        int shortest = 1;
+        while (shortest < maxLen && counts[shortest] == 0) {
+            shortest++;
+        }
+        if (shortest < maxLen) {
+            counts[shortest]--;
+            counts[shortest + 1]++;
+        }
+        maxLen = 0;
+        for (int len = 1; len <= 17; len++) {
+            if (counts[len] > 0) {
+                maxLen = len;
+            }
+        }
+    }
+    // hand the lengths back to the symbols, shortest codes first
+    int[] byLength = new int[256];
+    int at = 0;
+    for (int len = 1; len <= 16; len++) {
+        for (int i = 0; i < 256; i++) {
+            if (lengths[i] == len) {
+                byLength[at] = i;
+                at++;
+            }
+        }
+    }
+    int[] finalLengths = new int[256];
+    at = 0;
+    for (int len = 1; len <= 16; len++) {
+        for (int i = 0; i < counts[len]; i++) {
+            finalLengths[byLength[at]] = len;
+            at++;
+        }
+    }
+    return finalLengths;
+}
+
+// Canonical codes from code lengths (same order a decoder rebuilds).
+bool jpegHuffCodes(int[] lengths, int[] codeOf, int[] sizeOf) {
+    for (int i = 0; i < 256; i++) {
+        codeOf[i] = 0;
+        sizeOf[i] = 0;
+    }
+    int[] counts = new int[17];
+    int used = 0;
+    for (int s = 0; s < 256; s++) {
+        if (lengths[s] > 0) {
+            counts[lengths[s]]++;
+            used++;
+        }
+    }
+    if (used == 0) { return false; }
+    int code = 0;
+    int k = 0;
+    for (int len = 1; len <= 16; len++) {
+        for (int s = 0; s < 256; s++) {
+            if (lengths[s] != len) { continue; }
+            codeOf[s] = code;
+            sizeOf[s] = len;
+            code++;
+            k++;
+        }
+        code = code << 1;
+    }
+    return true;
+}
+
+// Bit size (category) of a coefficient value: 0 for 0, else the number
+// of bits needed for the magnitude. DC diffs land in 0..15, AC
+// magnitudes in 0..10 for 8-bit precision.
+int jpegCategory(int value) {
+    if (value == 0) {
+        return 0;
+    }
+    if (value < 0) {
+        value = 0 - value;
+    }
+    int size = 0;
+    while (value > 0) {
+        size++;
+        value = value >> 1;
+    }
+    return size;
+}
+
+// The amplitude bits transmitted for a value of known category: positive
+// values go out as-is, negatives as value + (1 << size) - 1 (T.81 F.1).
+int jpegAmplitudeBits(int value, int size) {
+    if (value >= 0) {
+        return value;
+    }
+    return value + (1 << size) - 1;
+}
